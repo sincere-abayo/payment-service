@@ -10,6 +10,8 @@ import {
 } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { PrismaService } from '../prisma/prisma.service';
+import { NameMismatchRetryService } from '../disbursement/name-mismatch-retry.service';
+import { buildCustomerRef, parseJobIdFromCustomerRef } from '../payment/xentry-pay/customer-ref';
 import {
   JOB_SEND_WEBHOOK,
   WEBHOOK_QUEUE,
@@ -61,6 +63,7 @@ export class WebhookService {
   constructor(
     private readonly prisma: PrismaService,
     @InjectQueue(WEBHOOK_QUEUE) private readonly webhookQueue: Queue,
+    private readonly nameMismatchRetry: NameMismatchRetryService,
   ) {}
 
   async handleMtnCallback(payload: CallbackPayload) {
@@ -370,14 +373,31 @@ export class WebhookService {
   }
 
   private async findPaymentByProviderReference(providerReference: string) {
-    // XentriPay references can be either our customerReference (job id) or the
+    // XentriPay references can be either our customerReference (the job id,
+    // with an `-rN` suffix after a name-mismatch resubmission) or the
     // provider-returned internalRef (stored in mtnRef after initiation).
-    return this.prisma.disbursementJob.findFirst({
+    const job = await this.prisma.disbursementJob.findFirst({
       where: {
-        OR: [{ mtnRef: providerReference }, { id: providerReference }],
+        OR: [
+          { mtnRef: providerReference },
+          { id: providerReference },
+          { id: parseJobIdFromCustomerRef(providerReference) },
+        ],
       },
-      select: { id: true, batchId: true, status: true },
+      select: { id: true, batchId: true, status: true, nameRetryCount: true, mtnRef: true },
     });
+
+    if (!job) {
+      return null;
+    }
+
+    // A callback for an earlier attempt must not overwrite the resubmission:
+    // only the reference of the attempt currently in flight may settle the job.
+    const isCurrentAttempt =
+      providerReference === buildCustomerRef(job.id, job.nameRetryCount) ||
+      providerReference === job.mtnRef;
+
+    return isCurrentAttempt ? job : null;
   }
 
   private async updatePaymentStatus(
@@ -392,6 +412,46 @@ export class WebhookService {
     }
 
     const newStatus = this.mapEventToStatus(event.status);
+
+    if (newStatus === JobStatus.FAILED) {
+      const failReason = `XentriPay: ${event.status.toLowerCase()}${event.failureReason ? ` (${event.failureReason})` : ''}`;
+
+      const job = await this.prisma.disbursementJob.findUnique({
+        where: { id: payment.id },
+        include: {
+          batch: { select: { tenantId: true, userPseudoId: true, isWithdraw: true } },
+        },
+      });
+
+      if (job) {
+        const retried = await this.nameMismatchRetry.maybeRetry({
+          job: {
+            id: job.id,
+            batchId: job.batchId,
+            phone: job.phone,
+            amount: job.amount,
+            jobType: job.jobType,
+            recipientName: job.recipientName,
+            telecomProviderId: job.telecomProviderId,
+            nameRetryCount: job.nameRetryCount,
+          },
+          batch: {
+            tenantId: job.batch.tenantId,
+            userPseudoId: job.batch.userPseudoId,
+            isWithdraw: job.batch.isWithdraw,
+          },
+          reason: failReason,
+          correctedName: event.validatedAccountName,
+        });
+
+        if (retried) {
+          this.logger.warn(
+            `Name mismatch on job ${payment.id} (webhook ${event.status}); resubmitted with the registered name`,
+          );
+          return;
+        }
+      }
+    }
 
     await this.prisma.disbursementJob.updateMany({
       where: {
@@ -493,10 +553,11 @@ export class WebhookService {
     }
 
     const payload = {
-      event: 'batch.completed',
+      event: batch.isWithdraw ? 'withdrawal.completed' : 'batch.completed',
       batchId: batch.id,
       tenantId: batch.tenantId,
       userPseudoId: batch.userPseudoId,
+      isWithdraw: batch.isWithdraw,
       status: computedStatus,
       totalAmount: batch.totalAmount,
       totalCharges: batch.totalCharges,
@@ -509,6 +570,7 @@ export class WebhookService {
         mtnRef: job.mtnRef,
         recipientName: job.recipientName,
         validatedRecipientName: job.validatedRecipientName,
+        telecomProviderId: job.telecomProviderId,
         failReason: job.failReason,
       })),
       timestamp: new Date().toISOString(),

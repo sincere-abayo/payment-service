@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { XentryPayHelper } from './xentry-pay.helper';
+import { resolveTelecomProviderId } from '../telecom-provider';
 import {
   MoneyMovementInput,
   MoneyMovementResult,
@@ -42,7 +43,10 @@ export class XentryPayProvider implements PaymentProvider {
 
     const response = await this.xentry.initiatePayout({
       customerReference: input.externalId,
-      telecomProviderId: input.providerCode?.trim() || '63510',
+      // Explicit code wins; otherwise derive the network from the MSISDN prefix
+      // so an Airtel 072/073 payout is never silently submitted as MTN.
+      telecomProviderId:
+        input.providerCode?.trim() || resolveTelecomProviderId(input.phone) || '63510',
       msisdn: phone.local,
       name: input.recipientName?.trim() || `User ${input.externalId}`,
       transactionType: 'PAYOUT',

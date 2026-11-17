@@ -7,9 +7,17 @@ import { WebhookModule } from '../webhook/webhook.module';
 import { DisbursementCommands } from './disbursement.commands';
 import { DisbursementProcessor } from './disbursement.processor';
 import { DisbursementService } from './disbursement.service';
+import { NameMismatchRetryModule } from './name-mismatch-retry.module';
 
 @Module({
-  imports: [MasterModule, PaymentProviderModule, PrismaModule, QueueModule, WebhookModule],
+  imports: [
+    MasterModule,
+    PaymentProviderModule,
+    PrismaModule,
+    QueueModule,
+    WebhookModule,
+    NameMismatchRetryModule,
+  ],
   providers: [DisbursementService, DisbursementCommands, DisbursementProcessor],
   exports: [DisbursementService],
 })

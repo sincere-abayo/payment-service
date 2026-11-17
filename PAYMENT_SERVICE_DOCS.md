@@ -823,7 +823,8 @@ Supported codes in this deployment: `mtn`, `xentry`.
 // - totalCharges > 0
 // - recipients[] min 1 item
 // - recipients[].name is optional (Xentry returns the provider-validated account name)
-// - recipients[].telecomProviderId is optional (Xentry telecom code, default 63510)
+// - recipients[].telecomProviderId is optional; when omitted the network is
+//   derived from the phone prefix (078/079 -> 63510 MTN, 072/073 -> 63514 Airtel)
 // - chargeReceiverName is optional but required for Xentry: every MSISDN must send its
 //   registered account name (Xentry rejects with 400 "Correct Registered name is : ...")
 // - fails fast if the routed provider (ADM_SETRTE_5I7K) has no credentials configured

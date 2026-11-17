@@ -98,7 +98,7 @@ Always branch on `success`, and use `message` for operator-facing diagnostics.
 | `phone` | string | ✅ | Non-empty; `+2507…`/`2507…` are normalized to local `07…` automatically |
 | `amount` | int | ✅ | Positive integer |
 | `name` | string | ⬜ | Registered MoMo account name (strongly recommended — see §5) |
-| `telecomProviderId` | string | ⬜ | Provider code, e.g. `"63510"` for Xentry MTN MoMo |
+| `telecomProviderId` | string | ⬜ | Provider code, e.g. `"63510"` (MTN) / `"63514"` (Airtel); derived from the phone prefix when omitted |
 
 **Example**
 

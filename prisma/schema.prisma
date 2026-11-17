@@ -206,6 +206,11 @@ model DisbursementJob {
   /// Registered account name parsed from a provider name-mismatch rejection
   /// (Xentry "Correct Registered name is : ..."); tenants use it to correct beneficiary data.
   validatedRecipientName String?
+  /// Wallet network sent to the provider (e.g. 63510 MTN, 63514 Airtel). Resolved
+  /// from the phone prefix when the caller does not supply it.
+  telecomProviderId String?
+  /// Number of automatic name-mismatch resubmissions already performed for this job.
+  nameRetryCount    Int               @default(0)
   failReason   String?
   createdAt    DateTime          @default(now())
   updatedAt    DateTime          @updatedAt

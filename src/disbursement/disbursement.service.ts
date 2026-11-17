@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -13,6 +14,7 @@ import {
 import { PaymentProviderService } from '../payment/payment-provider.service';
 import { PaymentProviderName } from '../payment/payment-provider.types';
 import { toPrismaPaymentProvider } from '../payment/payment-provider.mapper';
+import { resolveTelecomProviderId } from '../payment/telecom-provider';
 import { PrismaService } from '../prisma/prisma.service';
 
 type RecipientInput = {
@@ -20,7 +22,7 @@ type RecipientInput = {
   amount: number;
   /** Optional registered account name; Xentry returns the provider-validated name. */
   name?: string;
-  /** Optional provider telecom code (e.g. 63510 for Xentry MTN MoMo payouts). */
+  /** Optional provider telecom code (63510 MTN, 63514 Airtel); resolved from the phone prefix when omitted. */
   telecomProviderId?: string;
 };
 
@@ -45,7 +47,7 @@ type InitiateWithdrawPayload = {
   amount?: number;
   /** Xentry validates this against the recipient wallet during its OTP flow. */
   name?: string;
-  /** Xentry telecom ID; defaults to MTN Mobile Money (63510). */
+  /** Xentry telecom ID; resolved from the phone prefix when omitted (63510 MTN, 63514 Airtel). */
   telecomProviderId?: string;
 };
 
@@ -104,6 +106,9 @@ export class DisbursementService {
     });
 
     if (existing) {
+      if (existing.isWithdraw) {
+        throw new BadRequestException('idempotencyKey is already used by a withdrawal batch');
+      }
       return {
         batchId: existing.id,
         status: existing.status,
@@ -134,6 +139,8 @@ export class DisbursementService {
         );
       }
     }
+
+    const chargeTelecomProviderId = resolveTelecomProviderId(chargeReceiver);
 
     const batch = await this.prisma.$transaction(async (tx) => {
       const createdBatch = await tx.disbursementBatch.create({
@@ -175,6 +182,9 @@ export class DisbursementService {
             totalCharged: recipient.amount,
             status: JobStatus.QUEUED,
             ...(recipient.name ? { recipientName: recipient.name } : {}),
+            ...(recipient.telecomProviderId
+              ? { telecomProviderId: recipient.telecomProviderId }
+              : {}),
           },
         });
 
@@ -201,6 +211,7 @@ export class DisbursementService {
           totalCharged: totalCharges,
           status: JobStatus.QUEUED,
           ...(chargeReceiverName ? { recipientName: chargeReceiverName } : {}),
+          ...(chargeTelecomProviderId ? { telecomProviderId: chargeTelecomProviderId } : {}),
         },
       });
 
@@ -285,6 +296,7 @@ export class DisbursementService {
         mtnRef: job.mtnRef,
         recipientName: job.recipientName,
         validatedRecipientName: job.validatedRecipientName,
+        telecomProviderId: job.telecomProviderId,
         failReason: job.failReason,
       })),
       createdAt: batch.createdAt,
@@ -302,18 +314,66 @@ export class DisbursementService {
       throw new BadRequestException('Tenant context could not be resolved');
     }
 
-    const idempotencyKey = this.requireString(payload.idempotencyKey, 'idempotencyKey');
-    const userPseudoId = this.requireString(payload.userPseudoId, 'userPseudoId');
+    const idempotencyKey = this.requireWithdrawalIdempotencyKey(payload.idempotencyKey);
+    const userPseudoId = this.requireBoundedString(payload.userPseudoId, 'userPseudoId', 200);
     const phone = this.normalizePhone(this.requireString(payload.phone, 'phone'));
     const amount = this.requirePositiveInteger(payload.amount, 'amount');
+    if (!/^0(?:72|73|78|79)\d{7}$/.test(phone)) {
+      throw new BadRequestException('phone must be a supported Rwandan mobile-money number');
+    }
+    const configuredMaximum = Number(process.env.WITHDRAW_MAX_AMOUNT_RWF ?? '10000000');
+    const maximum = Number.isSafeInteger(configuredMaximum) && configuredMaximum > 0
+      ? configuredMaximum
+      : 10_000_000;
+    if (amount > maximum) {
+      throw new BadRequestException(`amount exceeds the maximum withdrawal of ${maximum} RWF`);
+    }
+    const name = payload.name === undefined
+      ? undefined
+      : this.requireBoundedString(payload.name, 'name', 120);
+    const telecomProviderId = payload.telecomProviderId === undefined
+      ? resolveTelecomProviderId(phone)
+      : this.requireString(payload.telecomProviderId, 'telecomProviderId');
+    if (!telecomProviderId || !['63510', '63514'].includes(telecomProviderId)) {
+      throw new BadRequestException('telecomProviderId must identify MTN Rwanda or Airtel Rwanda');
+    }
 
     const existing = await this.prisma.disbursementBatch.findUnique({
       where: { tenantId_idempotencyKey: { tenantId, idempotencyKey } },
-      include: { jobs: { select: { id: true } } },
+      include: {
+        jobs: {
+          select: {
+            id: true,
+            phone: true,
+            amount: true,
+            recipientName: true,
+            telecomProviderId: true,
+            jobType: true,
+          },
+        },
+      },
     });
     if (existing) {
       if (!existing.isWithdraw) {
         throw new BadRequestException('idempotencyKey is already used by a disbursement batch');
+      }
+      const existingJob = existing.jobs[0];
+      if (
+        existing.userPseudoId !== userPseudoId ||
+        existing.senderPhone !== phone ||
+        existing.totalAmount !== amount ||
+        existing.totalCharges !== 0 ||
+        existing.jobs.length !== 1 ||
+        !existingJob ||
+        existingJob.jobType !== JobType.PAYOUT ||
+        existingJob.phone !== phone ||
+        existingJob.amount !== amount ||
+        (existingJob.recipientName ?? undefined) !== name ||
+        (existingJob.telecomProviderId ?? undefined) !== telecomProviderId
+      ) {
+        throw new ConflictException(
+          'idempotencyKey is already bound to different withdrawal details',
+        );
       }
       return {
         batchId: existing.id,
@@ -329,16 +389,13 @@ export class DisbursementService {
     }
 
     const providerName = await this.paymentProviders.assertProviderConfigured('withdraw', tenantId);
-    const name = payload.name === undefined ? undefined : this.requireString(payload.name, 'name');
     if (providerName === PaymentProviderName.XENTRY && !name) {
       throw new BadRequestException(
         "name is required for Xentry withdrawals and must match the recipient's registered wallet account name",
       );
     }
-    const telecomProviderId = payload.telecomProviderId === undefined
-      ? undefined
-      : this.requireString(payload.telecomProviderId, 'telecomProviderId');
-
+    // The wallet network is derived from the MSISDN prefix (078/079 → MTN,
+    // 072/073 → Airtel) when the tenant does not send telecomProviderId.
     const created = await this.prisma.$transaction(async (tx) => {
       const batch = await tx.disbursementBatch.create({
         data: {
@@ -366,6 +423,7 @@ export class DisbursementService {
           totalCharged: amount,
           status: JobStatus.QUEUED,
           ...(name ? { recipientName: name } : {}),
+          ...(telecomProviderId ? { telecomProviderId } : {}),
         },
       });
       return { batch, job };
@@ -396,6 +454,7 @@ export class DisbursementService {
       phone,
       amount,
       recipientName: name,
+      telecomProviderId,
       requestedAmount: amount,
       providerFee: 0,
       totalChargedToTenant: amount,
@@ -427,6 +486,24 @@ export class DisbursementService {
     }
 
     return value.trim();
+  }
+
+  private requireBoundedString(value: unknown, fieldName: string, maxLength: number): string {
+    const normalized = this.requireString(value, fieldName);
+    if (normalized.length > maxLength) {
+      throw new BadRequestException(`${fieldName} must be at most ${maxLength} characters`);
+    }
+    return normalized;
+  }
+
+  private requireWithdrawalIdempotencyKey(value: unknown): string {
+    const key = this.requireBoundedString(value, 'idempotencyKey', 200);
+    if (!/^[A-Za-z0-9_-]{8,200}$/.test(key)) {
+      throw new BadRequestException(
+        'idempotencyKey must be 8-200 characters using letters, numbers, _ or -',
+      );
+    }
+    return key;
   }
 
   /**
@@ -493,11 +570,18 @@ export class DisbursementService {
         );
       }
 
+      const phone = this.normalizePhone((recipient as RecipientInput).phone);
+      // A missing telecom code is derived from the MSISDN prefix (078/079 →
+      // MTN, 072/073 → Airtel) instead of defaulting every payout to MTN.
+      const resolvedTelecomProviderId = telecomProviderId?.trim()
+        ? telecomProviderId.trim()
+        : resolveTelecomProviderId(phone);
+
       return {
-        phone: this.normalizePhone((recipient as RecipientInput).phone),
+        phone,
         amount: (recipient as RecipientInput).amount,
         ...(name?.trim() ? { name: name.trim() } : {}),
-        ...(telecomProviderId?.trim() ? { telecomProviderId: telecomProviderId.trim() } : {}),
+        ...(resolvedTelecomProviderId ? { telecomProviderId: resolvedTelecomProviderId } : {}),
       };
     });
   }

@@ -4,6 +4,7 @@ import { Job, Queue } from 'bullmq';
 import { JobStatus, PaymentProvider as PrismaPaymentProvider } from '@prisma/client';
 import { PaymentProviderService } from '../payment/payment-provider.service';
 import { XentryPayHelper } from '../payment/xentry-pay/xentry-pay.helper';
+import { buildCustomerRef } from '../payment/xentry-pay/customer-ref';
 import {
   DISBURSEMENT_QUEUE,
   JOB_CHECK_PAYOUT_STATUS,
@@ -11,28 +12,14 @@ import {
 } from '../queue/queue.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { WebhookService } from '../webhook/webhook.service';
+import { NameMismatchRetryService } from './name-mismatch-retry.service';
+import type {
+  CheckPayoutStatusQueueJob,
+  DisbursementQueueJob,
+} from './disbursement-queue.types';
 
-export type DisbursementQueueJob = {
-  jobId: string;
-  batchId: string;
-  tenantId: string;
-  userPseudoId: string;
-  phone: string;
-  amount: number;
-  jobType: 'PAYOUT' | 'CHARGE';
-  /** Recipient registered account name — optional; Xentry returns the validated name. */
-  recipientName?: string;
-  /** Provider-specific telecom code (e.g. 63510 for Xentry MTN MoMo payouts). */
-  telecomProviderId?: string;
-  /** Withdrawal jobs resolve provider routing through the withdraw setting. */
-  isWithdraw?: boolean;
-};
+export type { CheckPayoutStatusQueueJob, DisbursementQueueJob };
 
-export type CheckPayoutStatusQueueJob = {
-  jobId: string;
-  batchId: string;
-  attempt: number;
-};
 
 /** Delay before the first status poll after a provider accepted a pending payout. */
 const FIRST_POLL_DELAY_MS = 30_000;
@@ -52,6 +39,7 @@ export class DisbursementProcessor extends WorkerHost {
     private readonly xentryHelper: XentryPayHelper,
     private readonly webhookService: WebhookService,
     @InjectQueue(DISBURSEMENT_QUEUE) private readonly disbursementQueue: Queue,
+    private readonly nameMismatchRetry: NameMismatchRetryService,
   ) {
     super();
   }
@@ -69,8 +57,10 @@ export class DisbursementProcessor extends WorkerHost {
   }
 
   private async handleTransfer(payload: DisbursementQueueJob): Promise<void> {
+    const retryCount = payload.nameRetryCount ?? 0;
+
     const claimed = await this.prisma.disbursementJob.updateMany({
-      where: { id: payload.jobId, status: JobStatus.QUEUED },
+      where: { id: payload.jobId, status: JobStatus.QUEUED, nameRetryCount: retryCount },
       data: {
         status: JobStatus.PROCESSING,
         failReason: null,
@@ -80,6 +70,7 @@ export class DisbursementProcessor extends WorkerHost {
 
     // BullMQ delivery is at-least-once. A retry/duplicate must not initiate a
     // second payout or regress a job already resolved by a provider callback.
+    // nameRetryCount keeps a stale delivery from the previous attempt out.
     if (claimed.count === 0) {
       return;
     }
@@ -87,7 +78,7 @@ export class DisbursementProcessor extends WorkerHost {
     try {
       const transfer = await this.paymentProviders.transfer(
         {
-          externalId: payload.jobId,
+          externalId: buildCustomerRef(payload.jobId, retryCount),
           phone: payload.phone,
           amount: payload.amount,
           tenantId: payload.tenantId,
@@ -127,6 +118,32 @@ export class DisbursementProcessor extends WorkerHost {
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'Unknown transfer error';
 
+      const retried = await this.nameMismatchRetry.maybeRetry({
+        job: {
+          id: payload.jobId,
+          batchId: payload.batchId,
+          phone: payload.phone,
+          amount: payload.amount,
+          jobType: payload.jobType,
+          recipientName: payload.recipientName ?? null,
+          telecomProviderId: payload.telecomProviderId ?? null,
+          nameRetryCount: retryCount,
+        },
+        batch: {
+          tenantId: payload.tenantId,
+          userPseudoId: payload.userPseudoId,
+          isWithdraw: Boolean(payload.isWithdraw),
+        },
+        reason,
+      });
+
+      if (retried) {
+        this.logger.warn(
+          `Name mismatch on ${payload.jobType} job ${payload.jobId}; resubmitted with the registered name`,
+        );
+        return;
+      }
+
       await this.prisma.disbursementJob.updateMany({
         where: {
           id: payload.jobId,
@@ -157,14 +174,18 @@ export class DisbursementProcessor extends WorkerHost {
 
     const job = await this.prisma.disbursementJob.findUnique({
       where: { id: jobId },
-      include: { batch: { select: { provider: true } } },
+      include: {
+        batch: { select: { provider: true, tenantId: true, userPseudoId: true, isWithdraw: true } },
+      },
     });
 
     if (!job) {
       return;
     }
 
-    if (job.status === JobStatus.SUCCESS || job.status === JobStatus.FAILED) {
+    // Terminal results are final; a QUEUED job has its own transfer in flight
+    // (including a name-mismatch resubmission) and must not be polled yet.
+    if (job.status !== JobStatus.PROCESSING) {
       return;
     }
 
@@ -195,9 +216,11 @@ export class DisbursementProcessor extends WorkerHost {
     if (isXentry) {
       try {
         // XentriPay's check-status endpoint expects the customerReference sent
-        // at initiation. That value is our job ID, not XentriPay's internalRef
-        // stored in mtnRef.
-        const status = await this.xentryHelper.checkPayoutStatus(job.id);
+        // at initiation. That value is our job ID (plus an attempt suffix after
+        // a name-mismatch resubmission), not XentriPay's internalRef in mtnRef.
+        const status = await this.xentryHelper.checkPayoutStatus(
+          buildCustomerRef(job.id, job.nameRetryCount),
+        );
         const mapped = this.mapProviderStatus(status.status);
 
         if (mapped === JobStatus.SUCCESS || mapped === JobStatus.FAILED) {
@@ -206,6 +229,35 @@ export class DisbursementProcessor extends WorkerHost {
             mapped === JobStatus.FAILED
               ? this.buildXentryFailureReason(status)
               : null;
+
+          if (failureReason) {
+            const retried = await this.nameMismatchRetry.maybeRetry({
+              job: {
+                id: job.id,
+                batchId: job.batchId,
+                phone: job.phone,
+                amount: job.amount,
+                jobType: job.jobType,
+                recipientName: job.recipientName,
+                telecomProviderId: job.telecomProviderId,
+                nameRetryCount: job.nameRetryCount,
+              },
+              batch: {
+                tenantId: job.batch.tenantId,
+                userPseudoId: job.batch.userPseudoId,
+                isWithdraw: job.batch.isWithdraw,
+              },
+              reason: failureReason,
+              correctedName: validatedName,
+            });
+
+            if (retried) {
+              this.logger.warn(
+                `Name mismatch on job ${jobId} (status ${status.status}); resubmitted with the registered name`,
+              );
+              return;
+            }
+          }
 
           await this.prisma.disbursementJob.updateMany({
             where: {
@@ -245,9 +297,7 @@ export class DisbursementProcessor extends WorkerHost {
    * instead of scraping failReason. Returns null when the message is unrelated.
    */
   private extractValidatedRecipientName(reason: string): string | null {
-    const match = /Correct Registered name is\s*:\s*([^)]+)/i.exec(reason);
-    const name = match?.[1]?.trim();
-    return name ? name : null;
+    return this.nameMismatchRetry.extractValidatedName(reason);
   }
 
   private buildXentryFailureReason(status: {

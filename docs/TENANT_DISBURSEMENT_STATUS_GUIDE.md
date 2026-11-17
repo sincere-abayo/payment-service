@@ -44,17 +44,32 @@ curl -X POST https://payments.transpip.com/ \
     "userPseudoId": "user_abc123",
     "phone": "0781111111",
     "amount": 5000,
-    "name": "Alice Uwase",
-    "telecomProviderId": "63510"
+    "name": "Alice Uwase"
   }'
 ```
 
 `name` is mandatory for XentriPay and must be the recipient's registered wallet
-name. `telecomProviderId` identifies the wallet network (`63510` for MTN Mobile
-Money and `63514` for Airtel Money). XentriPay accepts the payout as pending and
-requires the authorized business user to confirm its OTP; acceptance is not
-payment confirmation. Poll `WDR_STATUS_7G8H` using its returned `batchId` until
-the single job is `SUCCESS` or `FAILED`.
+name. `telecomProviderId` is optional and is derived from the phone number when
+omitted (`078`/`079` → `63510` MTN Mobile Money, `072`/`073` → `63514` Airtel
+Money); send it explicitly only when you need to override the derived network.
+XentriPay accepts the payout as pending and requires the authorized business
+user to confirm its OTP; acceptance is not payment confirmation. Poll
+`WDR_STATUS_7G8H` using its returned `batchId` until the single job is `SUCCESS`
+or `FAILED`.
+
+### Name mismatch is retried up to twice by the service
+
+If XentriPay rejects the payout because the submitted `name` differs from the
+wallet's registered name (`Correct Registered name is : ...`), the Payment
+Service resubmits the same payout up to two times with the provider-validated
+name from `validatedRecipientName`. During those resubmissions the job stays
+`QUEUED` / `PROCESSING` — a tenant never sees a `FAILED` status for the first
+two mismatches, and `failReason` stays `null`.
+
+Only if the corrected attempt fails again does the job become `FAILED`, with the
+final rejection in `failReason` and the registered name in
+`validatedRecipientName`. Tenants should still send the registered name up
+front; the automatic retry is a safety net, not a substitute for correct data.
 
 ### Withdrawal lifecycle is the same as disbursement
 
@@ -105,6 +120,7 @@ The important fields in each `jobs[]` item are:
 | `mtnRef` | Historical field name containing the provider reference |
 | `recipientName` | Submitted name or provider-validated name after processing |
 | `validatedRecipientName` | Provider-returned registered name when available on a failure |
+| `telecomProviderId` | Wallet network used for the payout (`63510` MTN, `63514` Airtel) |
 | `failReason` | Provider or processing failure explanation; `null` on non-failed jobs |
 
 ### Successful example
@@ -234,9 +250,12 @@ changing financial records.
 3. Stop polling at `COMPLETED` or `PARTIALLY_FAILED`.
 4. On `PARTIALLY_FAILED`, retain all successful jobs. Never resubmit them.
 5. Inspect each failed job's `failReason` and `validatedRecipientName`.
-6. If the data can be corrected, submit only the failed recipient in a new batch
+6. A name-mismatch rejection is already resubmitted once by the Payment Service
+   with the registered name; if that job still ends up `FAILED`, review the
+   beneficiary data instead of resubmitting unchanged.
+7. If the data can be corrected, submit only the failed recipient in a new batch
    with a new `idempotencyKey`.
-7. Escalate wallet, provider configuration, reversal, and unexplained rejection
+8. Escalate wallet, provider configuration, reversal, and unexplained rejection
    failures to operations rather than retrying automatically.
 
 ## 7. Suggested tenant-side decision logic
