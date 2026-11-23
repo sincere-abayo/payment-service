@@ -70,6 +70,7 @@ enum PaymentProvider {
   ITEC
   MTN
   XENTRY
+  KITOVUPAY
 }
 
 model ProviderFeeConfig {
@@ -134,6 +135,19 @@ model MtnPayConfig {
   updatedAt       DateTime @updatedAt
 
   @@map("mtn_pay_configs")
+}
+
+/// KitovuPay merchant API credentials and inbound callback URL.
+model KitovuPayConfig {
+  id          String   @id @default("main")
+  baseUrl     String   @default("https://gateway.uat.kitovupay.com")
+  apiKey      String   @default("")
+  apiSecret   String   @default("")
+  callbackUrl String   @default("")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("kitovu_pay_configs")
 }
 
 model ApiKey {
@@ -209,6 +223,8 @@ model DisbursementJob {
   /// Wallet network sent to the provider (e.g. 63510 MTN, 63514 Airtel). Resolved
   /// from the phone prefix when the caller does not supply it.
   telecomProviderId String?
+  /// KitovuPay requires a globally unique seven-digit transaction externalId.
+  kitovuExternalId String? @unique
   /// Number of automatic name-mismatch resubmissions already performed for this job.
   nameRetryCount    Int               @default(0)
   failReason   String?

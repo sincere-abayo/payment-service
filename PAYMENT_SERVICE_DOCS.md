@@ -677,7 +677,8 @@ No JWT needed for tenant flows — tenant apiKey identifies tenant while common 
 #### `ADM_SETRTE_5I7K` — provider routing
 
 Chooses which provider handles collections and disbursements (applies without restart).
-Supported codes in this deployment: `mtn`, `xentry`.
+Supported codes in this deployment: `mtn`, `xentry`, `kitovupay`. KitovuPay
+supports disbursement and withdrawal only; do not select it for Collection.
 
 ```json
 // Request body
@@ -690,6 +691,39 @@ Supported codes in this deployment: `mtn`, `xentry`.
 > If the stored routing still holds the legacy `itec` value (shared database from the
 > arvash deployment), `DSB_INIT_3C4D` fails fast with a clear error until you run
 > `ADM_SETRTE_5I7K`.
+
+#### `ADM_SETKTV_1A2B` — KitovuPay settings
+
+Configure the gateway URL, API key, API secret, and this service's public
+callback endpoint. The default gateway URL is KitovuPay UAT.
+
+```json
+{
+  "baseUrl": "https://gateway.uat.kitovupay.com",
+  "apiKey": "<KITOVUPAY_API_KEY>",
+  "apiSecret": "<KITOVUPAY_API_SECRET>",
+  "callbackUrl": "https://payments.example.com/webhooks/providers/kitovupay/disbursement"
+}
+```
+
+Then route payout flows through the provider while preserving the Collection
+route, for example:
+
+```json
+{
+  "default": "xentry",
+  "collection": "mtn",
+  "disbursement": "kitovupay",
+  "withdraw": "kitovupay"
+}
+```
+
+KitovuPay POST requests use HMAC-SHA256 over compact JSON
+`{"method":"POST","path":"...","body":{...}}`; status GET requests use
+`x-api-key`. A payout is initially `PROCESSING`. The callback only schedules a
+status lookup; the service settles the job from KitovuPay's authenticated
+`GET /merchant-transaction/payment/:externalId` response. The integration
+allocates a unique seven-digit external ID per payout attempt.
 
 #### `ADM_SETXTR_1P3R` — Xentry (XentriPay) settings
 

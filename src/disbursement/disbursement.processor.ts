@@ -1,9 +1,13 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
+import { randomInt } from 'crypto';
 import { Job, Queue } from 'bullmq';
 import { JobStatus, PaymentProvider as PrismaPaymentProvider } from '@prisma/client';
 import { PaymentProviderService } from '../payment/payment-provider.service';
 import { XentryPayHelper } from '../payment/xentry-pay/xentry-pay.helper';
+import { KitovuPayHelper } from '../payment/kitovupay/kitovupay.helper';
+import { fromPrismaPaymentProvider } from '../payment/payment-provider.mapper';
+import { PaymentProviderName } from '../payment/payment-provider.types';
 import { buildCustomerRef } from '../payment/xentry-pay/customer-ref';
 import {
   DISBURSEMENT_QUEUE,
@@ -37,6 +41,7 @@ export class DisbursementProcessor extends WorkerHost {
     private readonly prisma: PrismaService,
     private readonly paymentProviders: PaymentProviderService,
     private readonly xentryHelper: XentryPayHelper,
+    private readonly kitovuHelper: KitovuPayHelper,
     private readonly webhookService: WebhookService,
     @InjectQueue(DISBURSEMENT_QUEUE) private readonly disbursementQueue: Queue,
     private readonly nameMismatchRetry: NameMismatchRetryService,
@@ -76,17 +81,29 @@ export class DisbursementProcessor extends WorkerHost {
     }
 
     try {
-      const transfer = await this.paymentProviders.transfer(
-        {
+      const storedJob = await this.prisma.disbursementJob.findUnique({
+        where: { id: payload.jobId },
+        select: { kitovuExternalId: true, batch: { select: { provider: true } } },
+      });
+      const isKitovu = storedJob && fromPrismaPaymentProvider(storedJob.batch.provider) === PaymentProviderName.KITOVUPAY;
+      const providerExternalId = isKitovu
+        ? await this.ensureKitovuExternalId(payload.jobId, storedJob.kitovuExternalId)
+        : undefined;
+      const transferInput = {
           externalId: buildCustomerRef(payload.jobId, retryCount),
           phone: payload.phone,
           amount: payload.amount,
           tenantId: payload.tenantId,
           recipientName: payload.recipientName,
           providerCode: payload.telecomProviderId,
-        },
-        payload.isWithdraw ? 'withdraw' : 'disbursement',
-      );
+          ...(providerExternalId ? { providerExternalId } : {}),
+        };
+      const transfer = isKitovu
+        ? await this.paymentProviders.transferWithProvider(PaymentProviderName.KITOVUPAY, transferInput)
+        : await this.paymentProviders.transfer(
+            transferInput,
+            payload.isWithdraw ? 'withdraw' : 'disbursement',
+          );
 
       const terminalStatus = transfer.pending ? JobStatus.PROCESSING : JobStatus.SUCCESS;
 
@@ -212,6 +229,32 @@ export class DisbursementProcessor extends WorkerHost {
     }
 
     const isXentry = job.batch.provider === PrismaPaymentProvider.XENTRY;
+
+    if (job.batch.provider === PrismaPaymentProvider.KITOVUPAY) {
+      try {
+        const externalId = job.kitovuExternalId;
+        if (!externalId) throw new Error('KitovuPay externalId is missing from the disbursement job');
+        const status = await this.kitovuHelper.checkStatus(externalId);
+        const mapped = this.mapKitovuStatus(status.status);
+        if (mapped === JobStatus.SUCCESS || mapped === JobStatus.FAILED) {
+          await this.prisma.disbursementJob.updateMany({
+            where: { id: job.id, status: JobStatus.PROCESSING },
+            data: {
+              status: mapped,
+              mtnRef: status.reference_id || job.mtnRef,
+              failReason: mapped === JobStatus.FAILED ? `KitovuPay: ${status.reason || status.status}` : null,
+            },
+          });
+          await this.webhookService.dispatchBatchWebhook(batchId);
+          return;
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Unknown KitovuPay status error';
+        this.logger.warn(`KitovuPay status poll failed for job ${jobId}: ${reason}`);
+      }
+      await this.scheduleStatusPoll(payload, attempt + 1, deadline);
+      return;
+    }
 
     if (isXentry) {
       try {
@@ -351,5 +394,42 @@ export class DisbursementProcessor extends WorkerHost {
       default:
         return JobStatus.QUEUED;
     }
+  }
+
+  private mapKitovuStatus(status: string): JobStatus {
+    switch (status.toUpperCase()) {
+      case 'APPROVED':
+      case 'SUCCESSFUL':
+      case 'COMPLETED':
+      case 'SUCCESS':
+        return JobStatus.SUCCESS;
+      case 'REJECTED':
+      case 'FAILED':
+      case 'CANCELLED':
+        return JobStatus.FAILED;
+      default:
+        return JobStatus.PROCESSING;
+    }
+  }
+
+  private async ensureKitovuExternalId(jobId: string, existing: string | null): Promise<string> {
+    if (existing) return existing;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const candidate = randomInt(1_000_000, 10_000_000).toString();
+      try {
+        const claimed = await this.prisma.disbursementJob.updateMany({
+          where: { id: jobId, kitovuExternalId: null },
+          data: { kitovuExternalId: candidate },
+        });
+        if (claimed.count === 1) return candidate;
+        const current = await this.prisma.disbursementJob.findUnique({
+          where: { id: jobId }, select: { kitovuExternalId: true },
+        });
+        if (current?.kitovuExternalId) return current.kitovuExternalId;
+      } catch (error) {
+        if (!(error instanceof Error) || !('code' in error) || error.code !== 'P2002') throw error;
+      }
+    }
+    throw new Error('Could not allocate a unique seven-digit KitovuPay externalId');
   }
 }

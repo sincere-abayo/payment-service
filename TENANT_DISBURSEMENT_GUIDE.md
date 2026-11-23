@@ -311,7 +311,24 @@ when its status is `COMPLETED` or `PARTIALLY_FAILED`.
 
 ---
 
-## 6. Completion webhook (optional)
+## 6. KitovuPay-specific rules
+
+KitovuPay is available for mobile-money disbursements when `disbursement` is
+routed to `kitovupay`. `name` is required for every recipient and
+`chargeReceiverName` is required for the charge receiver. Rwanda MTN (`078`/`079`)
+and Airtel (`072`/`073`) are supported; the service formats each number for the
+selected rail. Bank-of-Kigali payouts are not exposed by the current tenant API.
+
+KitovuPay initiation is asynchronous. The service uses its own unique seven-digit
+provider reference, then confirms the final result through KitovuPay's status API.
+Keep polling `DSB_STATUS_4E5F` while a job is `PROCESSING`; never retry a pending
+job by creating a new batch. Provider fees are not added to this service's
+`providerFee`/`totalChargedToTenant` fields yet, so the KitovuPay wallet must have
+sufficient balance for the gateway's charges as well as the payout amount.
+
+---
+
+## 7. Completion webhook (optional)
 
 If your tenant has a `webhookUrl` configured (set at tenant creation / update), the
 service POSTs **once**, when *all* jobs of a batch are terminal:
@@ -342,7 +359,7 @@ Content-Type: application/json
 
 ---
 
-## 7. Error reference
+## 8. Error reference
 
 **Validation (HTTP 400)** — exact messages you may see:
 

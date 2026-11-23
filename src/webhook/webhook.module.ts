@@ -7,10 +7,11 @@ import { WebhookController } from './webhook.controller';
 import { WebhookProcessor } from './webhook.processor';
 import { WebhookService } from './webhook.service';
 import { WebhookXentryController } from './webhook.xentry.controller';
+import { WebhookKitovuPayController } from './webhook.kitovupay.controller';
 
 @Module({
 	imports: [PrismaModule, QueueModule, PaymentProviderModule, NameMismatchRetryModule],
-	controllers: [WebhookController, WebhookXentryController],
+	controllers: [WebhookController, WebhookXentryController, WebhookKitovuPayController],
 	providers: [WebhookService, WebhookProcessor],
 	exports: [WebhookService],
 })

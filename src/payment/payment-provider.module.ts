@@ -7,6 +7,9 @@ import { ProviderRoutingService } from './provider-routing.service';
 import { XentryPayConfigService } from './xentry-pay/xentry-pay-config.service';
 import { XentryPayHelper } from './xentry-pay/xentry-pay.helper';
 import { XentryPayProvider } from './xentry-pay/xentry-pay.provider';
+import { KitovuPayConfigService } from './kitovupay/kitovupay-config.service';
+import { KitovuPayHelper } from './kitovupay/kitovupay.helper';
+import { KitovuPayProvider } from './kitovupay/kitovupay.provider';
 
 @Module({
   imports: [PrismaModule],
@@ -18,6 +21,9 @@ import { XentryPayProvider } from './xentry-pay/xentry-pay.provider';
     XentryPayConfigService,
     XentryPayHelper,
     XentryPayProvider,
+    KitovuPayConfigService,
+    KitovuPayHelper,
+    KitovuPayProvider,
   ],
   exports: [
     PaymentProviderService,
@@ -25,6 +31,8 @@ import { XentryPayProvider } from './xentry-pay/xentry-pay.provider';
     ProviderRoutingService,
     XentryPayConfigService,
     XentryPayHelper,
+    KitovuPayConfigService,
+    KitovuPayHelper,
   ],
 })
 export class PaymentProviderModule {}

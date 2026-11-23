@@ -9,6 +9,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ProviderRoutingService, ProviderRoutingCode } from '../payment/provider-routing.service';
 import { MtnPayConfigService, MtnSettingsInput, MtnSettingsView } from '../payment/mtn/mtn-config.service';
 import { XentryPayConfigService, XentrySettingsView } from '../payment/xentry-pay/xentry-pay-config.service';
+import { KitovuPayConfigService, KitovuPaySettings } from '../payment/kitovupay/kitovupay-config.service';
 
 @Injectable()
 export class AdminService {
@@ -17,6 +18,7 @@ export class AdminService {
     private readonly providerRoutingService: ProviderRoutingService,
     private readonly xentryPayConfigService: XentryPayConfigService,
     private readonly mtnPayConfigService: MtnPayConfigService,
+    private readonly kitovuPayConfigService: KitovuPayConfigService,
   ) {}
 
   async registerTenant(
@@ -912,6 +914,42 @@ export class AdminService {
       ].join(', '),
     });
 
+    return result;
+  }
+
+  async getKitovuPayConfig(adminId: string): Promise<KitovuPaySettings> {
+    const config = await this.kitovuPayConfigService.get();
+    await this.logAction(adminId, {
+      action: 'LISTED_KITOVUPAY_CONFIG',
+      targetType: 'KitovuPayConfig',
+      targetId: 'main',
+      note: `baseUrl=${config.baseUrl}, callbackUrl=${config.callbackUrl || '(unset)'}`,
+    });
+    return config;
+  }
+
+  async setKitovuPayConfig(
+    adminId: string,
+    payload: { baseUrl?: unknown; apiKey?: unknown; apiSecret?: unknown; callbackUrl?: unknown },
+  ): Promise<KitovuPaySettings> {
+    const optionalString = (value: unknown, field: string): string | undefined => {
+      if (value === undefined) return undefined;
+      if (typeof value !== 'string') throw new BadRequestException(`${field} must be a string`);
+      return value;
+    };
+    const result = await this.kitovuPayConfigService.upsert({
+      baseUrl: optionalString(payload.baseUrl, 'baseUrl'),
+      apiKey: optionalString(payload.apiKey, 'apiKey'),
+      apiSecret: optionalString(payload.apiSecret, 'apiSecret'),
+      callbackUrl: optionalString(payload.callbackUrl, 'callbackUrl'),
+    });
+    const mask = (value: string) => value ? `***${value.slice(-4)}` : '(unset)';
+    await this.logAction(adminId, {
+      action: 'SET_KITOVUPAY_CONFIG',
+      targetType: 'KitovuPayConfig',
+      targetId: 'main',
+      note: `baseUrl=${result.baseUrl}, callbackUrl=${result.callbackUrl || '(unset)'}, apiKey=${mask(result.apiKey)}, apiSecret=${mask(result.apiSecret)}`,
+    });
     return result;
   }
 

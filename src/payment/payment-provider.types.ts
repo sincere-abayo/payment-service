@@ -2,6 +2,7 @@
 export enum PaymentProviderName {
   MTN = 'mtn',
   XENTRY = 'xentry',
+  KITOVUPAY = 'kitovupay',
 }
 
 export type MoneyMovementInput = {
@@ -15,6 +16,8 @@ export type MoneyMovementInput = {
   recipientName?: string;
   /** Provider-specific telecom code — used by Xentry (e.g. 63510 for MTN MoMo). */
   providerCode?: string;
+  /** Stable seven-digit external reference required by KitovuPay. */
+  providerExternalId?: string;
   /** Collection customer identity required by providers such as Xentry. */
   customerName?: string;
   customerEmail?: string;

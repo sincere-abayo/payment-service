@@ -8,7 +8,7 @@ import {
 import { PaymentProviderName } from './payment-provider.types';
 
 /** Codes accepted when writing routing — ITEC is not available in this deployment. */
-export type ProviderRoutingCode = 'mtn' | 'xentry';
+export type ProviderRoutingCode = 'mtn' | 'xentry' | 'kitovupay';
 
 /** Codes displayed by GETRTE — may include 'itec' when the DB still holds it. */
 export type ProviderRoutingViewCode = ProviderRoutingCode | 'itec';
@@ -20,7 +20,7 @@ export type ProviderRoutingView = {
   withdraw: ProviderRoutingViewCode | null;
 };
 
-const WRITE_CODES: ProviderRoutingCode[] = ['mtn', 'xentry'];
+const WRITE_CODES: ProviderRoutingCode[] = ['mtn', 'xentry', 'kitovupay'];
 
 function toCode(value: PaymentProvider | null): ProviderRoutingViewCode | null {
   return value ? fromPrismaPaymentProvider(value) : null;
@@ -67,18 +67,22 @@ export class ProviderRoutingService {
       );
     }
 
-    if (raw === PaymentProviderName.MTN || raw === PaymentProviderName.XENTRY) {
-      return raw;
+    if (raw === PaymentProviderName.KITOVUPAY && kind === 'collection') {
+      throw new BadRequestException('KitovuPay is currently available for disbursement and withdrawal only.');
+    }
+
+    if ([PaymentProviderName.MTN, PaymentProviderName.XENTRY, PaymentProviderName.KITOVUPAY].includes(raw as PaymentProviderName)) {
+      return raw as PaymentProviderName;
     }
 
     if (raw === 'itec') {
       throw new BadRequestException(
-        'Payment provider "itec" is not available in this deployment. Run ADM_SETRTE_5I7K and set the provider to "mtn" or "xentry".',
+        `Payment provider "itec" is not available in this deployment. Run ADM_SETRTE_5I7K and set the provider to one of: ${WRITE_CODES.join(', ')}.`,
       );
     }
 
     throw new BadRequestException(
-      `Invalid payment provider "${raw}". Use "${PaymentProviderName.MTN}" or "${PaymentProviderName.XENTRY}".`,
+        `Invalid payment provider "${raw}". Use "${WRITE_CODES.join('", "')}".`,
     );
   }
 
@@ -95,7 +99,7 @@ export class ProviderRoutingService {
 
       if (!WRITE_CODES.includes(code)) {
         throw new BadRequestException(
-          `Invalid ${field} provider "${code}". Use "${WRITE_CODES[0]}" or "${WRITE_CODES[1]}".`,
+        `Invalid ${field} provider "${code}". Use one of: ${WRITE_CODES.join(', ')}.`,
         );
       }
 
@@ -108,6 +112,10 @@ export class ProviderRoutingService {
       disbursementProvider: normalize(payload.disbursement, 'disbursement'),
       withdrawProvider: normalize(payload.withdraw, 'withdraw'),
     };
+
+    if (payload.collection === 'kitovupay') {
+      throw new BadRequestException('KitovuPay is currently available for disbursement and withdrawal only.');
+    }
 
     if (!data.defaultProvider) {
       throw new BadRequestException('default provider is required');

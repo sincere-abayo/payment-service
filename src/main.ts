@@ -161,6 +161,13 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
     environment: 'sandbox',
     callbackUrl: 'https://api.example.com/webhooks/providers/mtn',
   },
+  ADM_GETKTV_3C4D: {},
+  ADM_SETKTV_1A2B: {
+    baseUrl: 'https://gateway.uat.kitovupay.com',
+    apiKey: 'kitovu-api-key',
+    apiSecret: 'kitovu-api-secret',
+    callbackUrl: 'https://api.example.com/webhooks/providers/kitovupay/disbursement',
+  },
 };
 
 const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
@@ -532,6 +539,15 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     apiKey: 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx',
     environment: 'sandbox',
     callbackUrl: 'https://api.example.com/webhooks/providers/mtn',
+  },
+  ADM_GETKTV_3C4D: {
+    baseUrl: 'https://gateway.uat.kitovupay.com',
+    apiKey: '***-key',
+    apiSecret: '***-secret',
+    callbackUrl: 'https://api.example.com/webhooks/providers/kitovupay/disbursement',
+  },
+  ADM_SETKTV_1A2B: {
+    message: 'KitovuPay settings updated',
   },
 };
 

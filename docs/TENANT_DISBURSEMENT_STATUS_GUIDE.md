@@ -33,6 +33,25 @@ Use `WDR_INIT_5E6F` to create one recipient `PAYOUT` without a charge job, and
 `ADM_SETRTE_5I7K` before using the XentriPay route. The withdrawal-specific route
 does not change normal disbursement routing.
 
+KitovuPay can also be selected for disbursement or withdrawal by setting the
+corresponding routing field to `"kitovupay"`. Configure its merchant API
+credentials and this service's public callback URL with `ADM_SETKTV_1A2B` first.
+KitovuPay currently supports Rwanda MTN and Airtel mobile money payouts. The
+recipient name is required. Provider callbacks trigger a status lookup; they do
+not directly mark a withdrawal complete.
+
+For example, keep the default and Collection provider unchanged while routing
+both payout flows through KitovuPay:
+
+```json
+{
+  "default": "xentry",
+  "collection": "mtn",
+  "disbursement": "kitovupay",
+  "withdraw": "kitovupay"
+}
+```
+
 ```bash
 curl -X POST https://payments.transpip.com/ \
   -H 'Content-Type: application/json' \

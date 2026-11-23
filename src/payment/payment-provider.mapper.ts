@@ -2,9 +2,14 @@ import { PaymentProvider as PrismaPaymentProvider } from '@prisma/client';
 import { PaymentProviderName } from './payment-provider.types';
 
 export function toPrismaPaymentProvider(name: PaymentProviderName): PrismaPaymentProvider {
-  return name === PaymentProviderName.XENTRY
-    ? PrismaPaymentProvider.XENTRY
-    : PrismaPaymentProvider.MTN;
+  switch (name) {
+    case PaymentProviderName.XENTRY:
+      return PrismaPaymentProvider.XENTRY;
+    case PaymentProviderName.KITOVUPAY:
+      return PrismaPaymentProvider.KITOVUPAY;
+    default:
+      return PrismaPaymentProvider.MTN;
+  }
 }
 
 /**
@@ -21,6 +26,10 @@ export function fromPrismaPaymentProvider(
 
   if (provider === PrismaPaymentProvider.MTN) {
     return PaymentProviderName.MTN;
+  }
+
+  if (provider === PrismaPaymentProvider.KITOVUPAY) {
+    return PaymentProviderName.KITOVUPAY;
   }
 
   return 'itec';

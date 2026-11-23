@@ -103,6 +103,7 @@ export class NameMismatchRetryService {
         validatedRecipientName: correctedName,
         failReason: null,
         mtnRef: null,
+        kitovuExternalId: null,
         nameRetryCount: nextRetryCount,
       },
     });

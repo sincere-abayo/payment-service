@@ -242,5 +242,23 @@ export class AdminCommands implements OnModuleInit {
         return this.adminService.setMtnPayConfig(context.adminId!, payload);
       },
     });
+
+    this.registry.register({
+      code: 'ADM_GETKTV_3C4D',
+      description: 'Get KitovuPay merchant API settings.',
+      roles: [Role.ADMIN],
+      requiresJwt: true,
+      requiresApiKey: false,
+      handler: async (_payload, context) => this.adminService.getKitovuPayConfig(context.adminId!),
+    });
+
+    this.registry.register({
+      code: 'ADM_SETKTV_1A2B',
+      description: 'Set KitovuPay base URL, API key, API secret, and callback URL.',
+      roles: [Role.ADMIN],
+      requiresJwt: true,
+      requiresApiKey: false,
+      handler: async (payload, context) => this.adminService.setKitovuPayConfig(context.adminId!, payload),
+    });
   }
 }

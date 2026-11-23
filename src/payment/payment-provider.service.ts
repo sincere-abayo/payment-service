@@ -3,6 +3,8 @@ import { MtnDirectProvider } from './mtn/mtn-direct.provider';
 import { ProviderRoutingService } from './provider-routing.service';
 import { XentryPayHelper } from './xentry-pay/xentry-pay.helper';
 import { XentryPayProvider } from './xentry-pay/xentry-pay.provider';
+import { KitovuPayConfigService } from './kitovupay/kitovupay-config.service';
+import { KitovuPayProvider } from './kitovupay/kitovupay.provider';
 import {
   MoneyMovementInput,
   MoneyMovementResult,
@@ -19,12 +21,15 @@ export class PaymentProviderService {
   constructor(
     private readonly routing: ProviderRoutingService,
     private readonly xentryHelper: XentryPayHelper,
+    private readonly kitovuConfig: KitovuPayConfigService,
     mtnProvider: MtnDirectProvider,
     xentryProvider: XentryPayProvider,
+    kitovuProvider: KitovuPayProvider,
   ) {
     this.providers = new Map<PaymentProviderName, PaymentProvider>([
       [PaymentProviderName.MTN, mtnProvider],
       [PaymentProviderName.XENTRY, xentryProvider],
+      [PaymentProviderName.KITOVUPAY, kitovuProvider],
     ]);
   }
 
@@ -46,6 +51,16 @@ export class PaymentProviderService {
     kind: Extract<MoneyMovementKind, 'disbursement' | 'withdraw'> = 'disbursement',
   ): Promise<MoneyMovementResult> {
     const provider = await this.resolve(kind, input);
+    return provider.transfer(input);
+  }
+
+  async transferWithProvider(name: PaymentProviderName, input: MoneyMovementInput): Promise<MoneyMovementResult> {
+    if (name === PaymentProviderName.KITOVUPAY && input.providerExternalId == null) {
+      throw new BadRequestException('KitovuPay transfer requires its persisted externalId.');
+    }
+    await this.assertNamedProviderConfigured(name);
+    const provider = this.providers.get(name);
+    if (!provider) throw new BadRequestException(`Unknown payment provider: ${name}`);
     return provider.transfer(input);
   }
 
@@ -77,6 +92,11 @@ export class PaymentProviderService {
     if (name === PaymentProviderName.XENTRY && !(await this.xentryHelper.isConfigured())) {
       throw new BadRequestException(
         'Xentry Pay provider selected but Xentry Pay is not configured. Set the API key via ADM_SETXTR_1P3R.',
+      );
+    }
+    if (name === PaymentProviderName.KITOVUPAY && !(await this.kitovuConfig.isConfigured())) {
+      throw new BadRequestException(
+        'KitovuPay is selected but not configured. Set its baseUrl, apiKey, apiSecret, and callbackUrl via ADM_SETKTV_1A2B.',
       );
     }
   }
