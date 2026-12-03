@@ -8,10 +8,11 @@ import { WebhookProcessor } from './webhook.processor';
 import { WebhookService } from './webhook.service';
 import { WebhookXentryController } from './webhook.xentry.controller';
 import { WebhookKitovuPayController } from './webhook.kitovupay.controller';
+import { WebhookKitovuPayCollectionController } from './webhook.kitovupay-collection.controller';
 
 @Module({
 	imports: [PrismaModule, QueueModule, PaymentProviderModule, NameMismatchRetryModule],
-	controllers: [WebhookController, WebhookXentryController, WebhookKitovuPayController],
+	controllers: [WebhookController, WebhookXentryController, WebhookKitovuPayController, WebhookKitovuPayCollectionController],
 	providers: [WebhookService, WebhookProcessor],
 	exports: [WebhookService],
 })

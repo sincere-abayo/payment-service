@@ -23,6 +23,10 @@ export class KitovuPayHelper {
     return this.request('POST', '/merchant-transaction/merchant/disbursement/mobile_money', body) as Promise<Record<string, unknown>>;
   }
 
+  async initiateCollection(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request('POST', '/merchant-transaction/merchant/collection/mobile_money', body) as Promise<Record<string, unknown>>;
+  }
+
   async checkStatus(externalId: string): Promise<KitovuPayStatus> {
     return this.request(
       'GET',

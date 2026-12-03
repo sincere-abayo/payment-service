@@ -2,6 +2,8 @@ import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { CollectionStatus, PaymentProvider as PrismaPaymentProvider } from '@prisma/client';
 import { Job, Queue } from 'bullmq';
+import { randomInt } from 'crypto';
+import { KitovuPayHelper } from '../payment/kitovupay/kitovupay.helper';
 import { fromPrismaPaymentProvider } from '../payment/payment-provider.mapper';
 import { PaymentProviderService } from '../payment/payment-provider.service';
 import { PaymentProviderName } from '../payment/payment-provider.types';
@@ -42,6 +44,7 @@ export class CollectionProcessor extends WorkerHost {
     private readonly prisma: PrismaService,
     private readonly paymentProviders: PaymentProviderService,
     private readonly xentry: XentryPayHelper,
+    private readonly kitovu: KitovuPayHelper,
     private readonly webhooks: WebhookService,
     @InjectQueue(COLLECTION_QUEUE) private readonly collectionQueue: Queue,
   ) {
@@ -68,6 +71,10 @@ export class CollectionProcessor extends WorkerHost {
     }
 
     try {
+      const providerExternalId =
+        payload.provider === PaymentProviderName.KITOVUPAY
+          ? await this.ensureKitovuExternalId(payload.collectionId)
+          : undefined;
       const result = await this.paymentProviders.collectWithProvider(payload.provider, {
         externalId: payload.collectionId,
         tenantId: payload.tenantId,
@@ -75,6 +82,7 @@ export class CollectionProcessor extends WorkerHost {
         amount: payload.amount,
         customerName: payload.customerName,
         customerEmail: payload.customerEmail,
+        ...(providerExternalId ? { providerExternalId } : {}),
       });
 
       await this.prisma.collection.updateMany({
@@ -89,7 +97,10 @@ export class CollectionProcessor extends WorkerHost {
         },
       });
 
-      if (result.pending && result.provider === PaymentProviderName.XENTRY) {
+      if (
+        result.pending &&
+        (result.provider === PaymentProviderName.XENTRY || result.provider === PaymentProviderName.KITOVUPAY)
+      ) {
         await this.scheduleStatusPoll(payload.collectionId, 0);
       } else {
         await this.webhooks.dispatchCollectionWebhook(payload.collectionId);
@@ -129,7 +140,7 @@ export class CollectionProcessor extends WorkerHost {
     }
 
     const provider = fromPrismaPaymentProvider(collection.provider);
-    if (provider !== PaymentProviderName.XENTRY) {
+    if (provider !== PaymentProviderName.XENTRY && provider !== PaymentProviderName.KITOVUPAY) {
       return;
     }
 
@@ -143,6 +154,11 @@ export class CollectionProcessor extends WorkerHost {
         },
       });
       await this.webhooks.dispatchCollectionWebhook(collection.id);
+      return;
+    }
+
+    if (provider === PaymentProviderName.KITOVUPAY) {
+      await this.checkKitovuStatus(collection, payload.attempt, deadline);
       return;
     }
 
@@ -172,6 +188,83 @@ export class CollectionProcessor extends WorkerHost {
     }
 
     await this.scheduleStatusPoll(collection.id, payload.attempt + 1, deadline);
+  }
+
+  private async checkKitovuStatus(
+    collection: { id: string; mtnRef: string | null; kitovuExternalId: string | null },
+    attempt: number,
+    deadline: number,
+  ): Promise<void> {
+    try {
+      if (!collection.kitovuExternalId) {
+        throw new Error('KitovuPay externalId is missing from the collection');
+      }
+      const status = await this.kitovu.checkStatus(collection.kitovuExternalId);
+      const terminal = this.mapKitovuStatus(status.status);
+      if (terminal) {
+        const updated = await this.prisma.collection.updateMany({
+          where: {
+            id: collection.id,
+            provider: PrismaPaymentProvider.KITOVUPAY,
+            status: CollectionStatus.PROCESSING,
+          },
+          data: {
+            status: terminal,
+            failReason:
+              terminal === CollectionStatus.FAILED
+                ? `KitovuPay: ${status.reason || status.status}`
+                : null,
+          },
+        });
+        // A callback-triggered check and a scheduled poll can race; only the
+        // one that actually settled the collection notifies the tenant.
+        if (updated.count === 1) {
+          await this.webhooks.dispatchCollectionWebhook(collection.id);
+        }
+        return;
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`KitovuPay collection ${collection.id} status check failed: ${reason}`);
+    }
+
+    await this.scheduleStatusPoll(collection.id, attempt + 1, deadline);
+  }
+
+  private mapKitovuStatus(status: string | undefined): CollectionStatus | null {
+    switch ((status ?? '').toUpperCase()) {
+      case 'APPROVED':
+      case 'SUCCESSFUL':
+      case 'SUCCESS':
+      case 'COMPLETED':
+        return CollectionStatus.SUCCESS;
+      case 'REJECTED':
+      case 'FAILED':
+      case 'CANCELLED':
+        return CollectionStatus.FAILED;
+      default:
+        return null;
+    }
+  }
+
+  private async ensureKitovuExternalId(collectionId: string): Promise<string> {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const current = await this.prisma.collection.findUnique({
+        where: { id: collectionId },
+        select: { kitovuExternalId: true },
+      });
+      if (current?.kitovuExternalId) return current.kitovuExternalId;
+      const candidate = randomInt(100_000, 1_000_000).toString();
+      try {
+        await this.prisma.collection.updateMany({
+          where: { id: collectionId, kitovuExternalId: null },
+          data: { kitovuExternalId: candidate },
+        });
+      } catch (error) {
+        if (!(error instanceof Error) || !('code' in error) || error.code !== 'P2002') throw error;
+      }
+    }
+    throw new Error('Could not allocate a unique six-digit KitovuPay externalId');
   }
 
   private async lookupXentryStatus(collectionId: string, providerRef: string | null) {

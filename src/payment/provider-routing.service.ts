@@ -67,10 +67,6 @@ export class ProviderRoutingService {
       );
     }
 
-    if (raw === PaymentProviderName.KITOVUPAY && kind === 'collection') {
-      throw new BadRequestException('KitovuPay is currently available for disbursement and withdrawal only.');
-    }
-
     if ([PaymentProviderName.MTN, PaymentProviderName.XENTRY, PaymentProviderName.KITOVUPAY].includes(raw as PaymentProviderName)) {
       return raw as PaymentProviderName;
     }
@@ -112,10 +108,6 @@ export class ProviderRoutingService {
       disbursementProvider: normalize(payload.disbursement, 'disbursement'),
       withdrawProvider: normalize(payload.withdraw, 'withdraw'),
     };
-
-    if (payload.collection === 'kitovupay') {
-      throw new BadRequestException('KitovuPay is currently available for disbursement and withdrawal only.');
-    }
 
     if (!data.defaultProvider) {
       throw new BadRequestException('default provider is required');

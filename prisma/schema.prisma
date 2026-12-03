@@ -259,6 +259,8 @@ model Collection {
   amount         Int
   status         CollectionStatus @default(QUEUED)
   mtnRef         String?
+  /// KitovuPay requires a unique six-digit externalId per collection.
+  kitovuExternalId String?        @unique
   failReason     String?
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
