@@ -8,6 +8,13 @@ export type KitovuPayStatus = {
   reason?: string | null;
 };
 
+/** KitovuPay's CloudFront firewall rejects non-browser user agents (Node's
+ * default `node`, curl), so requests present a browser-style agent. Override
+ * with KITOVUPAY_USER_AGENT if KitovuPay asks for a specific value. */
+const KITOVUPAY_USER_AGENT =
+  process.env.KITOVUPAY_USER_AGENT?.trim() ||
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
 export class KitovuPayHttpError extends Error {
   constructor(message: string, readonly statusCode: number) {
     super(message);
@@ -40,7 +47,11 @@ export class KitovuPayHelper {
       throw new Error('KitovuPay API key or secret is not configured.');
     }
 
-    const headers: Record<string, string> = { 'x-api-key': config.apiKey };
+    const headers: Record<string, string> = {
+      'x-api-key': config.apiKey,
+      Accept: 'application/json',
+      'User-Agent': KITOVUPAY_USER_AGENT,
+    };
     let serializedBody: string | undefined;
     if (method === 'POST') {
       if (!body) throw new Error('KitovuPay POST request body is required.');
