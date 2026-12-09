@@ -64,7 +64,16 @@ export class KitovuPayHelper {
     try {
       parsed = text ? JSON.parse(text) : {};
     } catch {
-      throw new Error(`KitovuPay returned invalid JSON (HTTP ${response.status}).`);
+      // A non-JSON body below 5xx means we did not reach the KitovuPay API at all
+      // (wrong baseUrl such as the marketing site, or a CDN/WAF block), so the
+      // request cannot have been processed: report it as a definitive client error
+      // so callers fail fast instead of polling for 24 hours. A 5xx non-JSON body
+      // (gateway outage page) stays retryable because the outcome is unknown.
+      const status = response.status >= 500 ? response.status : response.ok ? 422 : response.status;
+      throw new KitovuPayHttpError(
+        `KitovuPay returned a non-JSON response (HTTP ${response.status}, ${response.headers.get('content-type') || 'unknown content-type'}) from ${config.baseUrl}. Check the KitovuPay baseUrl and that this server's IP is allowed.`,
+        status,
+      );
     }
     if (!response.ok) {
       const error = parsed as { message?: string; error?: string; details?: string };
