@@ -571,9 +571,13 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     toWalletId: 'your-disbursement-wallet-id',
     amount: 50000,
     narration: 'Transfer from collection to disbursement wallet',
-    transactionId: 'WTX123456789',
+    transactionId: null,
     status: 'completed',
-    message: 'Wallet transfer completed successfully',
+    message: 'Wallet Funds Transfer Transaction Completed Successfully',
+    balances: {
+      collection: { before: 655, after: 155 },
+      disbursement: { before: 824, after: 1324 },
+    },
   },
 };
 

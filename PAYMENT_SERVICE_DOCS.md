@@ -830,11 +830,23 @@ and cannot be passed in the request.
   "toWalletId": "<disbursementWalletId>",
   "amount": 50000,
   "narration": "Transfer from collection to disbursement wallet",
-  "transactionId": "WTX123456789",
+  "transactionId": null,
   "status": "completed",
-  "message": "Wallet transfer completed successfully"
+  "message": "Wallet Funds Transfer Transaction Completed Successfully",
+  "balances": {
+    "collection":   { "before": 655, "after": 155 },
+    "disbursement": { "before": 824, "after": 1324 }
+  }
 }
 ```
+
+- KitovuPay's production response has **no transaction ID** (verified 2026-12-10:
+  `{ success, message, amount, from_wallet_balance_before/after,
+  to_wallet_balance_before/after }`), so `transactionId` is normally `null`. Match
+  transfers to the KitovuPay portal by amount and time; the full raw response is
+  kept in the `admin_actions` note.
+- `balances` are KitovuPay's wallet balances before/after the transfer (`null` if
+  KitovuPay omits them) — a quick way to check the remaining collection balance.
 
 - Calls `POST /wallet-funds-transfer-transaction/merchant/wallet-funds-transfer`
   (signed like every other KitovuPay POST).

@@ -1018,6 +1018,10 @@ export class AdminService {
         transactionId?: string;
         status?: string;
         data?: { transactionId?: string; status?: string };
+        from_wallet_balance_before?: unknown;
+        from_wallet_balance_after?: unknown;
+        to_wallet_balance_before?: unknown;
+        to_wallet_balance_after?: unknown;
       };
       try {
         response = (await this.kitovuPayHelper.walletFundsTransfer({
@@ -1045,8 +1049,8 @@ export class AdminService {
         );
       }
 
-      // The documented `transactionId` is not always present; accept the other
-      // reference fields KitovuPay uses elsewhere.
+      // KitovuPay's production response carries no transaction ID (only message,
+      // amount and before/after balances); keep looking in case it adds one.
       const pickId = (source: unknown): string | null => {
         if (!source || typeof source !== 'object') return null;
         const record = source as Record<string, unknown>;
@@ -1057,6 +1061,10 @@ export class AdminService {
         return null;
       };
       const transactionId = pickId(response) ?? pickId(response.data);
+      const toAmount = (value: unknown): number | null => {
+        const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+        return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : null;
+      };
       const status = (response.status ?? response.data?.status ?? (response.success ? 'completed' : 'failed')).toLowerCase();
       if (response.success === false || status === 'failed') {
         const reason = response.message || response.details || response.error || 'transfer failed';
@@ -1085,6 +1093,16 @@ export class AdminService {
         transactionId,
         status,
         message: response.message ?? 'Wallet transfer completed successfully',
+        balances: {
+          collection: {
+            before: toAmount(response.from_wallet_balance_before),
+            after: toAmount(response.from_wallet_balance_after),
+          },
+          disbursement: {
+            before: toAmount(response.to_wallet_balance_before),
+            after: toAmount(response.to_wallet_balance_after),
+          },
+        },
       };
     } finally {
       this.walletTransferInFlight = false;
