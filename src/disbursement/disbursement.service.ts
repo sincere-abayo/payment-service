@@ -31,11 +31,14 @@ type InitiateDisbursementPayload = {
   apiKey?: string;
   idempotencyKey?: string;
   userPseudoId?: string;
+  /** Ignored: payouts are funded from the provider wallet. */
   senderPhone?: string;
   totalAmount?: number;
+  /** No longer supported; any value other than 0 is rejected. */
   totalCharges?: number;
+  /** No longer supported; rejected when sent. */
   chargeReceiver?: string;
-  /** Optional registered account name for the charge receiver (required by Xentry). */
+  /** No longer used; ignored. */
   chargeReceiverName?: string;
   recipients?: RecipientInput[];
 };
@@ -67,28 +70,17 @@ export class DisbursementService {
 
     const idempotencyKey = this.requireString(payload.idempotencyKey, 'idempotencyKey');
     const userPseudoId = this.requireString(payload.userPseudoId, 'userPseudoId');
-    // Payouts are funded from the provider wallet, so senderPhone is optional
-    // metadata. Charges are optional too: with no totalCharges (or 0) the batch
-    // contains only the recipient payouts and no charge job is created.
-    const senderPhone =
-      payload.senderPhone == null || payload.senderPhone === ''
-        ? null
-        : this.normalizePhone(this.requireString(payload.senderPhone, 'senderPhone'));
-    const totalCharges =
-      payload.totalCharges == null ? 0 : this.requireNonNegativeInteger(payload.totalCharges, 'totalCharges');
-    const hasCharge = totalCharges > 0;
-    const chargeReceiver = hasCharge
-      ? this.normalizePhone(this.requireString(payload.chargeReceiver, 'chargeReceiver'))
-      : null;
-
-    if (senderPhone && chargeReceiver && senderPhone === chargeReceiver) {
-      throw new BadRequestException('senderPhone and chargeReceiver must be different');
+    // Every payout is a recipient funded from the provider wallet. senderPhone is
+    // accepted and ignored for older integrations; separate charge jobs are gone,
+    // so a fee must be sent as an ordinary recipient.
+    if (
+      (payload.totalCharges != null && payload.totalCharges !== 0) ||
+      (payload.chargeReceiver != null && payload.chargeReceiver !== '')
+    ) {
+      throw new BadRequestException(
+        'totalCharges/chargeReceiver are no longer supported: add the fee receiver as an entry in recipients',
+      );
     }
-
-    const chargeReceiverName =
-      !hasCharge || payload.chargeReceiverName === undefined
-        ? undefined
-        : this.requireString(payload.chargeReceiverName, 'chargeReceiverName');
 
     const totalAmount = this.requirePositiveInteger(payload.totalAmount, 'totalAmount');
     const recipients = this.requireRecipients(payload.recipients);
@@ -144,14 +136,8 @@ export class DisbursementService {
           );
         }
       });
-      if (hasCharge && !chargeReceiverName) {
-        throw new BadRequestException(
-          `chargeReceiverName is required for ${providerLabel} disbursements and must match the charge receiver's registered wallet account name`,
-        );
-      }
     }
 
-    const chargeTelecomProviderId = chargeReceiver ? resolveTelecomProviderId(chargeReceiver) : undefined;
 
     const batch = await this.prisma.$transaction(async (tx) => {
       const createdBatch = await tx.disbursementBatch.create({
@@ -160,10 +146,10 @@ export class DisbursementService {
           idempotencyKey,
           provider: toPrismaPaymentProvider(providerName),
           userPseudoId,
-          senderPhone,
+          senderPhone: null,
           totalAmount,
-          totalCharges,
-          chargeReceiver,
+          totalCharges: 0,
+          chargeReceiver: null,
           providerFee: 0,
           totalCharged: totalAmount,
           status: BatchStatus.PROCESSING,
@@ -212,33 +198,6 @@ export class DisbursementService {
         });
       }
 
-      if (chargeReceiver) {
-        const chargeJob = await tx.disbursementJob.create({
-          data: {
-            batchId: createdBatch.id,
-            phone: chargeReceiver,
-            amount: totalCharges,
-            jobType: JobType.CHARGE,
-            providerFee: 0,
-            totalCharged: totalCharges,
-            status: JobStatus.QUEUED,
-            ...(chargeReceiverName ? { recipientName: chargeReceiverName } : {}),
-            ...(chargeTelecomProviderId ? { telecomProviderId: chargeTelecomProviderId } : {}),
-          },
-        });
-
-        queuedJobs.push({
-          jobId: chargeJob.id,
-          batchId: createdBatch.id,
-          tenantId,
-          userPseudoId,
-          phone: chargeReceiver,
-          amount: totalCharges,
-          jobType: JobType.CHARGE,
-          ...(chargeReceiverName ? { recipientName: chargeReceiverName } : {}),
-        });
-      }
-
       return {
         batch: createdBatch,
         queuedJobs,
@@ -264,7 +223,7 @@ export class DisbursementService {
       status: batch.batch.status,
       provider: providerName,
       jobCount: batch.queuedJobs.length,
-      message: `Batch accepted. ${batch.queuedJobs.length} jobs queued (${recipients.length} payouts${chargeReceiver ? ' + 1 charge' : ''}).`,
+      message: `Batch accepted. ${batch.queuedJobs.length} payouts queued.`,
     };
   }
 
@@ -294,11 +253,8 @@ export class DisbursementService {
       provider: batch.provider.toLowerCase(),
       isWithdraw: batch.isWithdraw,
       totalAmount: batch.totalAmount,
-      totalCharges: batch.totalCharges,
       providerFee: batch.providerFee,
       totalChargedToTenant: batch.totalCharged,
-      senderPhone: batch.senderPhone,
-      chargeReceiver: batch.chargeReceiver,
       userPseudoId: batch.userPseudoId,
       jobs: batch.jobs.map((job) => ({
         jobId: job.id,
@@ -374,7 +330,6 @@ export class DisbursementService {
       const existingJob = existing.jobs[0];
       if (
         existing.userPseudoId !== userPseudoId ||
-        existing.senderPhone !== phone ||
         existing.totalAmount !== amount ||
         existing.totalCharges !== 0 ||
         existing.jobs.length !== 1 ||
@@ -418,10 +373,10 @@ export class DisbursementService {
           idempotencyKey,
           provider: toPrismaPaymentProvider(providerName),
           userPseudoId,
-          senderPhone: phone,
+          senderPhone: null,
           totalAmount: amount,
           totalCharges: 0,
-          chargeReceiver: phone,
+          chargeReceiver: null,
           providerFee: 0,
           totalCharged: amount,
           status: BatchStatus.PROCESSING,
@@ -519,13 +474,6 @@ export class DisbursementService {
       );
     }
     return key;
-  }
-
-  private requireNonNegativeInteger(value: unknown, field: string): number {
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-      throw new BadRequestException(`${field} must be a whole number of 0 or more`);
-    }
-    return value;
   }
 
   /**

@@ -83,9 +83,8 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
     idempotencyKey: 'idem_20260403_0001',
     userPseudoId: 'user_abc123',
     totalAmount: 35000,
-    // Optional: senderPhone is reference only (payouts are funded from the
-    // provider wallet). Add totalCharges > 0 with chargeReceiver and
-    // chargeReceiverName to also pay a fee job; omit them for payouts only.
+    // Recipients only: every payout (including any fee) is a recipient,
+    // funded from the provider wallet.
     recipients: [
       { phone: '0781111111', amount: 2000, name: 'Alice Uwase', telecomProviderId: '63510' },
       { phone: '0782222222', amount: 3000 },
@@ -362,16 +361,13 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     status: 'PROCESSING',
     provider: 'xentry',
     jobCount: 5,
-    message: 'Batch accepted. 5 jobs queued (5 payouts).',
+    message: 'Batch accepted. 5 payouts queued.',
   },
   DSB_STATUS_4E5F: {
     batchId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
     status: 'COMPLETED',
     provider: 'xentry',
     totalAmount: 35000,
-    totalCharges: 500,
-    senderPhone: '0788000000',
-    chargeReceiver: '0789000000',
     userPseudoId: 'user_abc123',
     jobs: [
       {
@@ -410,10 +406,9 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
   WDR_STATUS_7G8H: {
     batchId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
     status: 'PROCESSING',
-    provider: 'XENTRY',
+    provider: 'xentry',
     isWithdraw: true,
     totalAmount: 5000,
-    totalCharges: 0,
     jobs: [
       {
         jobId: 'a1c83712-4d3d-49a3-bd33-891957b7c3d5',
@@ -466,11 +461,8 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
         batchId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
         status: 'COMPLETED',
         totalAmount: 35000,
-        totalCharges: 500,
-        senderPhone: '0788000000',
-        chargeReceiver: '0789000000',
-        jobCount: 6,
-        successCount: 6,
+        jobCount: 5,
+        successCount: 5,
         createdAt: '2026-04-03T00:00:00.000Z',
         updatedAt: '2026-04-03T00:00:20.000Z',
       },
@@ -480,9 +472,6 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     batchId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
     status: 'COMPLETED',
     totalAmount: 35000,
-    totalCharges: 500,
-    senderPhone: '0788000000',
-    chargeReceiver: '0789000000',
     userPseudoId: 'user_abc123',
     jobs: [
       {

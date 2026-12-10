@@ -28,7 +28,7 @@ The `TNT_BTCHSTS_2C2D` command is an alias with the same request and response.
 
 ## Withdrawal / cashout
 
-Use `WDR_INIT_5E6F` to create one recipient `PAYOUT` without a charge job, and
+Use `WDR_INIT_5E6F` to create one recipient `PAYOUT`, and
 `WDR_STATUS_7G8H` to read it. Configure `withdraw: "xentry"` through
 `ADM_SETRTE_5I7K` before using the XentriPay route. The withdrawal-specific route
 does not change normal disbursement routing.
@@ -99,8 +99,8 @@ this guide. The only structural difference is the job count:
 
 | Flow | Jobs in the batch | Terminal batch result |
 |---|---|---|
-| Disbursement | One `PAYOUT` per recipient plus one `CHARGE` | `COMPLETED` or `PARTIALLY_FAILED` |
-| Withdrawal | One `PAYOUT`; no `CHARGE` | `COMPLETED` when paid, `PARTIALLY_FAILED` when the payout fails |
+| Disbursement | One `PAYOUT` per recipient | `COMPLETED` or `PARTIALLY_FAILED` |
+| Withdrawal | One `PAYOUT` | `COMPLETED` when paid, `PARTIALLY_FAILED` when the payout fails |
 
 For both flows, `PROCESSING` is not payment confirmation. Treat the recipient
 as paid only after its `PAYOUT` job reaches `SUCCESS`. A withdrawal failure has
@@ -109,9 +109,9 @@ disbursement payout.
 
 ## 2. Status lifecycle
 
-Each disbursement batch contains one `PAYOUT` job per recipient and one `CHARGE`
-job. A withdrawal batch contains one `PAYOUT` job and no `CHARGE` job; its
-statuses use this same table.
+Each disbursement batch contains one `PAYOUT` job per recipient; a withdrawal
+batch contains one `PAYOUT` job. Both use this same table. (Batches created before
+charge jobs were removed may still show a `CHARGE` job.)
 
 | Object | Status | Meaning | Tenant action |
 |---|---|---|---|
@@ -134,10 +134,13 @@ The important fields in each `jobs[]` item are:
 | Field | Meaning |
 |---|---|
 | `jobId` | Payment Service customer reference sent to XentriPay |
-| `type` | `PAYOUT` or `CHARGE` |
+| `type` | `PAYOUT` (`CHARGE` only on older batches) |
 | `status` | Tenant-facing job status |
 | `mtnRef` | Historical field name containing the provider reference |
 | `recipientName` | Submitted name or provider-validated name after processing |
+| `sentName` | The name you submitted, or `null` |
+| `registeredName` | The wallet's registered holder name from the provider, or `null` |
+| `nameMatch` | `true`/`false` when both names are known, else `null` |
 | `validatedRecipientName` | Provider-returned registered name when available on a failure |
 | `telecomProviderId` | Wallet network used for the payout (`63510` MTN, `63514` Airtel) |
 | `failReason` | Provider or processing failure explanation; `null` on non-failed jobs |
@@ -169,7 +172,7 @@ as paid.
   "jobId": "fb747e44-f4de-4116-b81e-ac9be7a31f38",
   "phone": "0789262977",
   "amount": 300,
-  "type": "CHARGE",
+  "type": "PAYOUT",
   "status": "FAILED",
   "mtnRef": "Ref1B39C6556501",
   "recipientName": "Fils Iradukunda",
@@ -204,8 +207,7 @@ present.
     "batchId": "303789da-7c93-4ba9-9b60-99c9e3faec54",
     "status": "PARTIALLY_FAILED",
     "provider": "xentry",
-    "totalAmount": 1000,
-    "totalCharges": 300,
+    "totalAmount": 1300,
     "jobs": [
       {
         "jobId": "job-success",
@@ -222,7 +224,7 @@ present.
         "jobId": "job-rejected",
         "phone": "0789262977",
         "amount": 300,
-        "type": "CHARGE",
+        "type": "PAYOUT",
         "status": "FAILED",
         "mtnRef": "Ref-rejected",
         "recipientName": "Fils Iradukunda",

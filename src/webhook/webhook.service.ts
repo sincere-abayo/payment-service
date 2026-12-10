@@ -561,7 +561,6 @@ export class WebhookService {
       isWithdraw: batch.isWithdraw,
       status: computedStatus,
       totalAmount: batch.totalAmount,
-      totalCharges: batch.totalCharges,
       jobs: batch.jobs.map((job) => ({
         jobId: job.id,
         phone: job.phone,
