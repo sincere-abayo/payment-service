@@ -1,194 +1,157 @@
 # Tenant Application Integration Guideline
 
-## 1) Short answer to your question
+How to structure your application around the Payment Service. Request and response
+details live in the command guides:
 
-Disbursement requests should be sent by the tenant backend, not directly by the tenant frontend.
+| Topic | Guide |
+|---|---|
+| Disbursements, withdrawals, wallet verification | [TENANT_DISBURSEMENT_GUIDE.md](TENANT_DISBURSEMENT_GUIDE.md) |
+| Payout status and failure handling | [docs/TENANT_DISBURSEMENT_STATUS_GUIDE.md](docs/TENANT_DISBURSEMENT_STATUS_GUIDE.md) |
+| Collections | [docs/TENANT_COLLECTION_GUIDE.md](docs/TENANT_COLLECTION_GUIDE.md) |
+| Recent changes | [docs/TENANT_API_CHANGES_2026-12.md](docs/TENANT_API_CHANGES_2026-12.md) |
 
-Recommended flow:
+## 1) Call the service from your backend only
 
-1. Tenant frontend collects user input and sends it to tenant backend.
-2. Tenant backend validates business rules and signs the request with required secrets.
-3. Tenant backend calls Payment Service POST /.
+1. Your frontend collects user input and sends it to your backend.
+2. Your backend validates business rules and adds the keys.
+3. Your backend calls the Payment Service `POST /`.
 
 Why backend only:
 
-- Tenant apiKey must never be exposed in browser/mobile apps.
-- Common x-api-key must never be exposed in browser/mobile apps.
-- Backend is the right place for idempotency, audit logging, retries, and rate control.
+- Your tenant `apiKey` and the service `x-api-key` must never reach a browser or
+  mobile app.
+- Your backend is the right place for idempotency, audit logging, retries and
+  reconciliation.
 
 ## 2) Endpoint and protocol
 
-- Method: POST
-- Path: /
-- Content-Type: application/json
-- Command routing: via x-command header
+- Method `POST`, path `/`, `Content-Type: application/json`
+- The command is selected with the `x-command` header
+- Production base URL: `https://payments.transpip.com`
 
-## 3) Required headers for tenant commands
+## 3) Required headers and body
 
-Every tenant command request must include:
+| Where | Name | Value |
+|---|---|---|
+| Header | `x-api-key` | Service key shared with you by operations |
+| Header | `x-command` | Command code |
+| Header | `Content-Type` | `application/json` |
+| Body | `apiKey` | Your tenant API key |
 
-- x-api-key: shared common gateway key (COMMON_X_API_KEY)
-- x-command: command code
-- Content-Type: application/json
+No `Authorization` header is needed for tenant commands; your tenant is identified by
+`apiKey`.
 
-Notes:
+## 4) Tenant commands
 
-- Authorization: Bearer token is not required for tenant disbursement commands.
-- Tenant identity is resolved from apiKey in request body.
+| Command | Purpose | Key body fields |
+|---|---|---|
+| `WLT_VERIFY_3K4M` | Look up a wallet's registered holder name | `phone` |
+| `COL_INIT_8A9B` | Request a payment from a customer | `idempotencyKey`, `userPseudoId`, `phone`, `amount`, `customerName` |
+| `COL_STATUS_9C0D` | Collection status | `collectionId` |
+| `DSB_INIT_3C4D` | Pay one or more recipients | `idempotencyKey`, `userPseudoId`, `totalAmount`, `recipients[]` (`phone`, `amount`, `name`) |
+| `DSB_STATUS_4E5F` | Payout batch status | `batchId` |
+| `WDR_INIT_5E6F` | Pay a single wallet (cash-out) | `idempotencyKey`, `userPseudoId`, `phone`, `amount`, `name` |
+| `WDR_STATUS_7G8H` | Withdrawal status | `batchId` |
+| `TNT_BTCHSTS_2C2D` | Batch status (short summary) | `batchId` |
+| `TNT_LSTBTCH_1A1B` | List your batches | `limit`, `offset` |
 
-## 4) Tenant commands and body requirements
+Rules that apply across commands:
 
-### A) DSB_INIT_3C4D (initiate disbursement batch)
+- Every payout is a **recipient** funded from the provider wallet. There is no sender
+  phone and no charge receiver; to pay a fee, add the fee receiver as a recipient.
+- `totalAmount` must equal the sum of recipient amounts.
+- Phone numbers may be sent as `07…`, `2507…` or `+2507…`.
+- `provider` in responses is lowercase (`kitovupay`, `xentry`, `mtn`); compare it
+  case-insensitively.
+- With KitovuPay, recipient names are verified against the wallet's registered name
+  and mismatched payouts are refused before money is sent (see the disbursement
+  guide, §7).
 
-Required x-command value:
+## 5) Example: verify, then pay
 
-- DSB_INIT_3C4D
-
-Required request body fields:
-
-- apiKey: string (raw active tenant API key)
-- idempotencyKey: string (required, unique per tenant for the same logical request)
-- userPseudoId: string (required)
-- senderPhone: string (required, number that authorizes/holds total funds)
-- totalAmount: positive integer (required)
-- totalCharges: positive integer (required)
-- chargeReceiver: non-empty string (required, must be different from senderPhone and receives charge amount)
-- recipients: non-empty array (required)
-
-Each recipients item must include:
-
-- phone: non-empty string
-- amount: positive integer
-
-Validation rules enforced by service:
-
-- recipients must be non-empty
-- each recipient amount must be a positive integer
-- totalAmount must equal sum(recipients.amount)
-- senderPhone and chargeReceiver are both required and must be different
-- tenant apiKey must exist, be active, and belong to an ACTIVE tenant
-
-Idempotency behavior:
-
-- If the same tenantId + idempotencyKey is submitted again, service returns the existing batch instead of creating duplicates.
-
-### B) DSB_STATUS_4E5F (get batch status)
-
-Required x-command value:
-
-- DSB_STATUS_4E5F
-
-Required request body fields:
-
-- apiKey: string (raw active tenant API key)
-- batchId: string (required)
-
-Access scope:
-
-- Tenant can only read status for its own batch.
-
-## 5) Example requests
-
-Example for DSB_INIT_3C4D:
-
+```http
 POST /
-Headers:
+x-api-key: <SERVICE_KEY>
+x-command: WLT_VERIFY_3K4M
+Content-Type: application/json
 
-- x-api-key: COMMON_X_API_KEY
-- x-command: DSB_INIT_3C4D
-- Content-Type: application/json
+{ "apiKey": "<TENANT_KEY>", "phone": "0781111111" }
+```
 
-Body:
-{
-"apiKey": "TENANT_RAW_API_KEY",
-"idempotencyKey": "disb-2026-04-04-acme-001",
-"userPseudoId": "user-92f1",
-"senderPhone": "256700000111",
-"totalAmount": 150000,
-"totalCharges": 3000,
-"chargeReceiver": "256700000999",
-"recipients": [
-{ "phone": "256700000001", "amount": 50000 },
-{ "phone": "256700000002", "amount": 100000 }
-]
-}
+→ `{ "accountName": "Alice UWASE", "network": "mtn", "verified": true, … }` — show it
+to your user and ask them to confirm.
 
-Example for DSB_STATUS_4E5F:
-
+```http
 POST /
-Headers:
+x-api-key: <SERVICE_KEY>
+x-command: DSB_INIT_3C4D
+Content-Type: application/json
 
-- x-api-key: COMMON_X_API_KEY
-- x-command: DSB_STATUS_4E5F
-- Content-Type: application/json
-
-Body:
 {
-"apiKey": "TENANT_RAW_API_KEY",
-"batchId": "b3e0b934-0a7a-4f79-b4ab-4be8c3694de8"
+  "apiKey": "<TENANT_KEY>",
+  "idempotencyKey": "payout_order_8812_1",
+  "userPseudoId": "user-92f1",
+  "totalAmount": 1500,
+  "recipients": [
+    { "phone": "0781111111", "amount": 1000, "name": "Alice Uwase" },
+    { "phone": "0731234567", "amount": 500, "name": "Jean Uwimana" }
+  ]
 }
+```
 
-## 6) Expected response patterns
+→ `{ "batchId": "…", "status": "PROCESSING", "provider": "kitovupay", "jobCount": 2, … }`,
+then poll `DSB_STATUS_4E5F` with the `batchId` until `COMPLETED` or `PARTIALLY_FAILED`.
 
-DSB_INIT_3C4D success response includes:
+## 6) What responses contain
 
-- batchId
-- status
-- jobCount
-- message
+- **Initiation** (`DSB_INIT_3C4D`, `WDR_INIT_5E6F`, `COL_INIT_8A9B`): an id
+  (`batchId` / `collectionId`), the initial `status`, `provider` and a `message`.
+  Acceptance is never proof of payment.
+- **Payout status**: batch `status`, `provider`, `totalAmount`, and `jobs[]` with
+  `status`, `mtnRef`, `sentName`, `registeredName`, `nameMatch` and `failReason`.
+- **Collection status**: `status`, `providerRef`, `failReason`.
 
-DSB_STATUS_4E5F success response includes:
+Only a job or collection status of `SUCCESS` means money moved.
 
-- batchId
-- status
-- totals, senderPhone, and chargeReceiver
-- userPseudoId
-- jobs[] with jobId, phone, amount, type, status, mtnRef, failReason
-- createdAt, updatedAt
+## 7) Error handling
 
-## 7) Error handling requirements for tenant backend
+| HTTP | Typical cause | Retry? |
+|---|---|---|
+| 400 | Invalid or missing fields, totals mismatch, removed charge fields | No — fix the request |
+| 401 | Missing/invalid `x-api-key`, missing/invalid/revoked tenant `apiKey` | No |
+| 403 | Tenant account not active | No — contact operations |
+| 404 | Batch, withdrawal or collection not found (or not yours) | No |
+| 409 | Withdrawal `idempotencyKey` reused with different details | No — use a new key |
+| 502 / 5xx / network | Transient failure | Yes, with backoff and the **same** `idempotencyKey` |
 
-Handle at least these classes:
-
-- 401 Unauthorized:
-  - missing/invalid x-api-key header
-  - missing/invalid/revoked tenant apiKey
-- 403 Forbidden:
-  - tenant account not active
-- 400 Bad Request:
-  - invalid payload, missing required fields, invalid totals
-- 404 Not Found:
-  - batch not found (or not owned by tenant)
-
-Recommended behavior:
-
-1. Do not retry 4xx validation/auth failures until corrected.
-2. Retry safe transient failures (network/5xx) with backoff.
-3. Keep idempotencyKey stable when retrying DSB_INIT_3C4D.
+Per-payout failures are reported inside the status response (`failReason`), not as
+HTTP errors.
 
 ## 8) Security and compliance checklist
 
-Tenant backend must:
+- Keep `apiKey` and the service key in a secrets manager or server-side environment
+  variables.
+- Never expose keys in frontend code, browser storage or logs; redact them in logs.
+- Use HTTPS only, with request timeouts (≥ 30 s) and a retry policy.
+- Treat incoming webhooks as unsigned notifications: confirm with a status command
+  before updating balances.
 
-- Store apiKey and COMMON_X_API_KEY in secure server-side secrets manager or environment vars.
-- Never expose keys in frontend code, browser storage, or logs.
-- Redact sensitive headers/body fields in logs.
-- Use HTTPS only.
-- Add request timeouts and retry policy for upstream resilience.
-- Enforce input validation before calling Payment Service.
+## 9) Go-live checklist
 
-## 9) Operational checklist for go-live
+1. Backend-only integration is in place.
+2. `idempotencyKey` generation is deterministic and collision-safe.
+3. No request still sends `totalCharges` or `chargeReceiver`.
+4. Recipient names come from your user's confirmation (ideally after `WLT_VERIFY_3K4M`).
+5. Polling, partial-failure handling and daily reconciliation are implemented.
+6. Request/response logging is sanitized.
+7. Alerting exists for failed batches and webhook delivery issues.
+8. A runbook exists for key rotation and incidents.
 
-Before production, tenant must confirm:
+## 10) Ownership model
 
-1. Backend-only integration is implemented.
-2. idempotencyKey generation is deterministic and collision-safe.
-3. Request/response logging is sanitized.
-4. Alerting exists for repeated failed batches and webhook delivery issues.
-5. Runbook exists for key rotation and incident response.
-
-## 10) Integration ownership model
-
-- Tenant frontend: collect and display user-facing transaction info only.
-- Tenant backend: all command calls to Payment Service, signing/auth, retries, idempotency, and reconciliation.
-- Payment Service: command validation, queueing, processing, and status retrieval.
+- **Your frontend:** collects input and shows results (including the verified holder
+  name).
+- **Your backend:** all calls to the Payment Service, keys, idempotency, retries,
+  polling and reconciliation.
+- **Payment Service:** validation, name verification, queueing, provider calls and
+  status confirmation.

@@ -1,307 +1,180 @@
-# Tenant Disbursement Status and Failure Guide
+# Tenant Disbursement & Withdrawal Status and Failure Guide
 
-This guide explains how a tenant application tracks XentriPay disbursement jobs,
-detects final success or failure, and handles provider rejection details.
+How your backend tracks disbursement and withdrawal payouts to a final result,
+and how to handle failures — for both providers (KitovuPay and XentriPay).
 
-## 1. Tenant status contract
+> Request formats are in [../TENANT_DISBURSEMENT_GUIDE.md](../TENANT_DISBURSEMENT_GUIDE.md).
+> Recent changes: [TENANT_API_CHANGES_2026-12.md](TENANT_API_CHANGES_2026-12.md).
 
-Use the tenant backend—not browser or mobile code—to call the Payment Service.
+## 1. Status commands
 
-- Production base URL: `https://payments.transpip.com`
-- Method and path: `POST /`
-- Command: `DSB_STATUS_4E5F`
-- Required header service key: `x-api-key`
-- Required tenant key: `apiKey` in the JSON request body
+| Command | Use for | Body |
+|---|---|---|
+| `DSB_STATUS_4E5F` | Any batch (disbursement or withdrawal) | `{ "apiKey", "batchId" }` |
+| `WDR_STATUS_7G8H` | Withdrawals only | `{ "apiKey", "batchId" }` — the `batchId`, not the `jobId` |
+| `TNT_BTCHSTS_2C2D` | Any batch, shorter summary | `{ "apiKey", "batchId" }` |
 
 ```bash
 curl -X POST https://payments.transpip.com/ \
   -H 'Content-Type: application/json' \
   -H 'x-api-key: <SERVICE_KEY>' \
   -H 'x-command: DSB_STATUS_4E5F' \
-  -d '{
-    "apiKey": "<TENANT_KEY>",
-    "batchId": "<BATCH_ID>"
-  }'
+  -d '{ "apiKey": "<TENANT_KEY>", "batchId": "<BATCH_ID>" }'
 ```
 
-The `TNT_BTCHSTS_2C2D` command is an alias with the same request and response.
+## 2. Batch contents
 
-## Withdrawal / cashout
-
-Use `WDR_INIT_5E6F` to create one recipient `PAYOUT`, and
-`WDR_STATUS_7G8H` to read it. Configure `withdraw: "xentry"` through
-`ADM_SETRTE_5I7K` before using the XentriPay route. The withdrawal-specific route
-does not change normal disbursement routing.
-
-KitovuPay can also be selected for disbursement or withdrawal by setting the
-corresponding routing field to `"kitovupay"`. Configure its merchant API
-credentials and this service's public callback URL with `ADM_SETKTV_1A2B` first.
-KitovuPay currently supports Rwanda MTN and Airtel mobile money payouts. The
-recipient name is required. Provider callbacks trigger a status lookup; they do
-not directly mark a withdrawal complete.
-
-For example, keep the default and Collection provider unchanged while routing
-both payout flows through KitovuPay:
-
-```json
-{
-  "default": "xentry",
-  "collection": "mtn",
-  "disbursement": "kitovupay",
-  "withdraw": "kitovupay"
-}
-```
-
-```bash
-curl -X POST https://payments.transpip.com/ \
-  -H 'Content-Type: application/json' \
-  -H 'x-api-key: <SERVICE_KEY>' \
-  -H 'x-command: WDR_INIT_5E6F' \
-  -d '{
-    "apiKey": "<TENANT_KEY>",
-    "idempotencyKey": "withdrawal-20261007-001",
-    "userPseudoId": "user_abc123",
-    "phone": "0781111111",
-    "amount": 5000,
-    "name": "Alice Uwase"
-  }'
-```
-
-`name` is mandatory for XentriPay and must be the recipient's registered wallet
-name. `telecomProviderId` is optional and is derived from the phone number when
-omitted (`078`/`079` → `63510` MTN Mobile Money, `072`/`073` → `63514` Airtel
-Money); send it explicitly only when you need to override the derived network.
-XentriPay accepts the payout as pending and requires the authorized business
-user to confirm its OTP; acceptance is not payment confirmation. Poll
-`WDR_STATUS_7G8H` using its returned `batchId` until the single job is `SUCCESS`
-or `FAILED`.
-
-### Name mismatch is retried up to twice by the service
-
-If XentriPay rejects the payout because the submitted `name` differs from the
-wallet's registered name (`Correct Registered name is : ...`), the Payment
-Service resubmits the same payout up to two times with the provider-validated
-name from `validatedRecipientName`. During those resubmissions the job stays
-`QUEUED` / `PROCESSING` — a tenant never sees a `FAILED` status for the first
-two mismatches, and `failReason` stays `null`.
-
-Only if the corrected attempt fails again does the job become `FAILED`, with the
-final rejection in `failReason` and the registered name in
-`validatedRecipientName`. Tenants should still send the registered name up
-front; the automatic retry is a safety net, not a substitute for correct data.
-
-### Withdrawal lifecycle is the same as disbursement
-
-Withdrawals use the exact same durable batch, job processing, XentriPay status
-polling, terminal-status rules, failure details, and tenant completion webhook
-as disbursements. Use the same polling and reconciliation behavior described in
-this guide. The only structural difference is the job count:
-
-| Flow | Jobs in the batch | Terminal batch result |
+| Flow | Jobs in the batch | Terminal batch status |
 |---|---|---|
-| Disbursement | One `PAYOUT` per recipient | `COMPLETED` or `PARTIALLY_FAILED` |
-| Withdrawal | One `PAYOUT` | `COMPLETED` when paid, `PARTIALLY_FAILED` when the payout fails |
+| Disbursement (`DSB_INIT_3C4D`) | One `PAYOUT` per recipient | `COMPLETED` or `PARTIALLY_FAILED` |
+| Withdrawal (`WDR_INIT_5E6F`) | One `PAYOUT` | `COMPLETED` when paid, `PARTIALLY_FAILED` when it fails |
 
-For both flows, `PROCESSING` is not payment confirmation. Treat the recipient
-as paid only after its `PAYOUT` job reaches `SUCCESS`. A withdrawal failure has
-the same `failReason` and `validatedRecipientName` fields as a failed
-disbursement payout.
+There are no charge jobs and no sender phone. Batches created before December 2026
+may still contain a `CHARGE` job; treat it like any other job.
 
-## 2. Status lifecycle
+## 3. Status lifecycle
 
-Each disbursement batch contains one `PAYOUT` job per recipient; a withdrawal
-batch contains one `PAYOUT` job. Both use this same table. (Batches created before
-charge jobs were removed may still show a `CHARGE` job.)
-
-| Object | Status | Meaning | Tenant action |
+| Object | Status | Meaning | Your action |
 |---|---|---|---|
 | Job | `QUEUED` | Waiting for a worker | Keep polling |
-| Job | `PROCESSING` | Submitted; XentriPay has not confirmed a final result | Keep polling; do not retry |
-| Job | `SUCCESS` | XentriPay reported `COMPLETED` or `SUCCESSFUL` | Reconcile as paid |
-| Job | `FAILED` | XentriPay reported `FAILED`, `REVERSED`, or `REJECTED`, or processing expired | Read `failReason`; do not treat as paid |
+| Job | `PROCESSING` | Sent to the provider; no final result yet | Keep polling; never retry |
+| Job | `SUCCESS` | Provider confirmed the payout | Reconcile as paid |
+| Job | `FAILED` | Rejected before sending, rejected by the provider, or not confirmed in 24 h | Read `failReason`; not paid |
 | Batch | `PROCESSING` | At least one job is not terminal | Keep polling |
-| Batch | `COMPLETED` | Every job succeeded | Finalize the batch |
-| Batch | `PARTIALLY_FAILED` | At least one job failed | Reconcile successful jobs and handle only failed jobs |
+| Batch | `COMPLETED` | Every job succeeded | Finalize |
+| Batch | `PARTIALLY_FAILED` | At least one job failed | Keep successes; handle failures only |
 
-An accepted XentriPay request or a provider reference is not proof of payment.
-Only the tenant-visible job status `SUCCESS` is proof that this service received a
-terminal success status from XentriPay.
+How provider results map to job status:
 
-## 3. Status response fields
+| Provider | `SUCCESS` when the provider reports | `FAILED` when the provider reports |
+|---|---|---|
+| KitovuPay | `APPROVED`, `SUCCESSFUL`, `SUCCESS`, `COMPLETED` | `REJECTED`, `FAILED`, `CANCELLED` |
+| XentriPay | `COMPLETED`, `SUCCESSFUL` | `FAILED`, `REVERSED`, `REJECTED` |
 
-The important fields in each `jobs[]` item are:
+Only `SUCCESS` proves payment. An accepted request or a provider reference does not.
+
+## 4. Job fields
 
 | Field | Meaning |
 |---|---|
-| `jobId` | Payment Service customer reference sent to XentriPay |
-| `type` | `PAYOUT` (`CHARGE` only on older batches) |
-| `status` | Tenant-facing job status |
-| `mtnRef` | Historical field name containing the provider reference |
-| `recipientName` | Submitted name or provider-validated name after processing |
-| `sentName` | The name you submitted, or `null` |
-| `registeredName` | The wallet's registered holder name from the provider, or `null` |
-| `nameMatch` | `true`/`false` when both names are known, else `null` |
-| `validatedRecipientName` | Provider-returned registered name when available on a failure |
-| `telecomProviderId` | Wallet network used for the payout (`63510` MTN, `63514` Airtel) |
-| `failReason` | Provider or processing failure explanation; `null` on non-failed jobs |
+| `jobId` | This service's job id |
+| `phone`, `amount` | Wallet paid and amount (RWF) |
+| `type` | `PAYOUT` |
+| `status` | `QUEUED` / `PROCESSING` / `SUCCESS` / `FAILED` |
+| `mtnRef` | Provider reference (historical name). KitovuPay: its transaction ID when returned, otherwise the service's 7-digit KitovuPay reference. XentriPay: `Ref…` |
+| `sentName` | Name you submitted, or `null` |
+| `registeredName` | Wallet's registered holder name from the provider, or `null` |
+| `nameMatch` | `true` / `false` when both names are known, else `null` |
+| `recipientName`, `validatedRecipientName` | Older equivalents of `sentName` / `registeredName`, kept for compatibility |
+| `telecomProviderId` | `63510` MTN / `63514` Airtel |
+| `failReason` | Explanation on `FAILED` jobs, `null` otherwise |
 
-### Successful example
+Use `registeredName` / `validatedRecipientName` rather than parsing names out of
+`failReason`.
 
-```json
-{
-  "jobId": "ef9875a2-563e-4129-885d-baf11c5128f6",
-  "phone": "0785988465",
-  "amount": 500,
-  "type": "PAYOUT",
-  "status": "SUCCESS",
-  "mtnRef": "Ref42FCC70F46DD",
-  "recipientName": "IMANISHIMWE Noel",
-  "validatedRecipientName": null,
-  "failReason": null
-}
-```
+## 5. Failure reasons and what to do
 
-### Rejected or failed example
+| `failReason` starts with | Provider | Meaning | What to do |
+|---|---|---|---|
+| `Recipient name mismatch:` | KitovuPay | Your `name` doesn't match the wallet holder; **nothing was sent** | Confirm the number with your user; resubmit with the right number/name |
+| `KitovuPay:` | KitovuPay | Provider reported a failure (reason included) | Review; resubmit only if the cause is fixed |
+| `KitovuPay disbursement rejected:` | KitovuPay | Provider refused the request | Review the message; contact operations if unclear |
+| `KitovuPay returned a non-JSON response` | KitovuPay | Service-side configuration/network block; nothing was sent | Contact operations; do not resubmit until resolved |
+| `XentriPay: payout rejected (Correct Registered name is : …)` | XentriPay | Name still wrong after the service's automatic retries | Update the beneficiary name from `registeredName` |
+| `XentriPay: payout failed (Insufficient wallet balance.)` | XentriPay | Merchant wallet empty | Contact operations |
+| `XentriPay: payout reversed` | XentriPay | Payout reversed by the provider | Contact operations |
+| `Provider status not confirmed within 24 hours` | Both | Provider never gave a final answer | Contact operations before resubmitting — it may still have paid |
 
-XentriPay statuses `REJECTED`, `FAILED`, and `REVERSED` are all returned to the
-tenant as `FAILED` because they are terminal and the recipient must not be treated
-as paid.
+**Name handling differs by provider:**
 
-```json
-{
-  "jobId": "fb747e44-f4de-4116-b81e-ac9be7a31f38",
-  "phone": "0789262977",
-  "amount": 300,
-  "type": "PAYOUT",
-  "status": "FAILED",
-  "mtnRef": "Ref1B39C6556501",
-  "recipientName": "Fils Iradukunda",
-  "validatedRecipientName": "Fils IRADUKUNDA",
-  "failReason": "XentriPay: payout rejected (Correct Registered name is : Fils IRADUKUNDA)"
-}
-```
+- **KitovuPay** checks names *before* paying. A mismatch fails the job immediately
+  and is **not** retried automatically. Omitting `name` skips the check and pays
+  the wallet holder.
+- **XentriPay** checks names when paying. On `Correct Registered name is : …` the
+  service resubmits up to two times with the registered name; the job stays
+  `QUEUED`/`PROCESSING` meanwhile and only becomes `FAILED` if that also fails.
 
-The service retains the most useful explanation XentriPay supplies in
-`statusMessage`, `reason`, or `message`. If XentriPay sends no detailed explanation,
-`failReason` still identifies the terminal result, for example
-`XentriPay: payout rejected`.
-
-Other possible processing failures include:
-
-```text
-XentriPay: payout failed (Insufficient wallet balance.)
-XentriPay: payout reversed
-Provider status not confirmed within 24 hours (providerRef: Ref...)
-```
-
-Do not parse a name from `failReason`. Use `validatedRecipientName` when it is
-present.
-
-## 4. Full terminal batch example
+## 6. Full terminal batch example (KitovuPay)
 
 ```json
 {
   "success": true,
   "command": "DSB_STATUS_4E5F",
   "data": {
-    "batchId": "303789da-7c93-4ba9-9b60-99c9e3faec54",
+    "batchId": "f21d9a7a-b712-4ae4-bdce-d25a0e27b1a2",
     "status": "PARTIALLY_FAILED",
-    "provider": "xentry",
-    "totalAmount": 1300,
+    "provider": "kitovupay",
+    "isWithdraw": false,
+    "totalAmount": 200,
+    "providerFee": 0,
+    "totalChargedToTenant": 200,
+    "userPseudoId": "user_abc123",
     "jobs": [
       {
-        "jobId": "job-success",
-        "phone": "0785988465",
-        "amount": 1000,
-        "type": "PAYOUT",
-        "status": "SUCCESS",
-        "mtnRef": "Ref-success",
-        "recipientName": "IMANISHIMWE Noel",
-        "validatedRecipientName": null,
-        "failReason": null
+        "jobId": "20120961-8656-4015-bb08-01452bb76e89",
+        "phone": "0781111111", "amount": 100, "type": "PAYOUT", "status": "SUCCESS",
+        "mtnRef": "2335107",
+        "recipientName": "Alice Uwase", "validatedRecipientName": "Alice Marie UWASE",
+        "sentName": "Alice Uwase", "registeredName": "Alice Marie UWASE", "nameMatch": true,
+        "telecomProviderId": "63510", "failReason": null
       },
       {
-        "jobId": "job-rejected",
-        "phone": "0789262977",
-        "amount": 300,
-        "type": "PAYOUT",
-        "status": "FAILED",
-        "mtnRef": "Ref-rejected",
-        "recipientName": "Fils Iradukunda",
-        "validatedRecipientName": "Fils IRADUKUNDA",
-        "failReason": "XentriPay: payout rejected (Correct Registered name is : Fils IRADUKUNDA)"
+        "jobId": "b1a2f403-04a0-4187-8e41-5069ca168861",
+        "phone": "0791111111", "amount": 100, "type": "PAYOUT", "status": "FAILED",
+        "mtnRef": null,
+        "recipientName": "Alice Uwase", "validatedRecipientName": "Jean UWIMANA",
+        "sentName": "Alice Uwase", "registeredName": "Jean UWIMANA", "nameMatch": false,
+        "telecomProviderId": "63510",
+        "failReason": "Recipient name mismatch: \"Alice Uwase\" does not match the wallet's registered holder \"Jean UWIMANA\". Payout not sent; check the phone number or send the registered name."
       }
-    ]
-  }
+    ],
+    "createdAt": "2026-12-10T01:51:54.641Z",
+    "updatedAt": "2026-12-10T01:52:27.059Z"
+  },
+  "timestamp": "2026-12-10T01:52:38.094Z"
 }
 ```
 
-## 5. Completion webhook
+## 7. Completion webhook
 
-When a tenant has a `webhookUrl`, the Payment Service sends `batch.completed` only
-after every job is `SUCCESS` or `FAILED`. Each webhook job includes the same
-`status`, `failReason`, and `validatedRecipientName` fields as the status command.
+When your tenant has a `webhookUrl`, the service sends one webhook after every job
+is terminal: `batch.completed` for disbursements, `withdrawal.completed` for
+withdrawals. It carries `batchId`, `tenantId`, `userPseudoId`, `isWithdraw`,
+`status`, `totalAmount` and the same `jobs[]` fields as `DSB_STATUS_4E5F`.
 
-```json
-{
-  "event": "batch.completed",
-  "batchId": "303789da-7c93-4ba9-9b60-99c9e3faec54",
-  "status": "PARTIALLY_FAILED",
-  "jobs": [
-    {
-      "jobId": "job-rejected",
-      "status": "FAILED",
-      "validatedRecipientName": "Fils IRADUKUNDA",
-      "failReason": "XentriPay: payout rejected (Correct Registered name is : Fils IRADUKUNDA)"
-    }
-  ]
-}
-```
+The webhook is unsigned. Respond `2xx` quickly and confirm with the status command
+before changing financial records. Delivery is retried up to 5 times, then dropped.
 
-The outgoing tenant webhook is currently unsigned. Treat it as a notification,
-respond with `2xx` quickly, and confirm its contents using `DSB_STATUS_4E5F` before
-changing financial records.
+## 8. Required tenant behavior
 
-## 6. Required tenant behavior
-
-1. Poll while the batch is `PROCESSING`. A 5–10 second interval is reasonable at
-   first; increase it to 30–60 seconds for longer-running batches.
-2. Never retry a `QUEUED` or `PROCESSING` job. It may still complete and a retry
-   could create a second payout attempt.
+1. Poll while the batch is `PROCESSING`: every 5–10 s at first, then 30–60 s.
+2. Never retry a `QUEUED` or `PROCESSING` job; it may still complete.
 3. Stop polling at `COMPLETED` or `PARTIALLY_FAILED`.
-4. On `PARTIALLY_FAILED`, retain all successful jobs. Never resubmit them.
-5. Inspect each failed job's `failReason` and `validatedRecipientName`.
-6. A name-mismatch rejection is already resubmitted once by the Payment Service
-   with the registered name; if that job still ends up `FAILED`, review the
-   beneficiary data instead of resubmitting unchanged.
-7. If the data can be corrected, submit only the failed recipient in a new batch
+4. On `PARTIALLY_FAILED`, keep the successful jobs and never resubmit them.
+5. For each failed job, read `failReason`, `registeredName` and `nameMatch`.
+6. Resubmit only after fixing the cause, only the failed recipients, in a new batch
    with a new `idempotencyKey`.
-8. Escalate wallet, provider configuration, reversal, and unexplained rejection
-   failures to operations rather than retrying automatically.
-
-## 7. Suggested tenant-side decision logic
+7. Escalate wallet, configuration, reversal and 24-hour-timeout failures to
+   operations instead of retrying.
 
 ```js
 function classifyBatch(batch) {
-  if (batch.status === 'PROCESSING') {
-    return { action: 'POLL_AGAIN' };
-  }
-
-  const succeeded = batch.jobs.filter((job) => job.status === 'SUCCESS');
+  if (batch.status === 'PROCESSING') return { action: 'POLL_AGAIN' };
   const failed = batch.jobs.filter((job) => job.status === 'FAILED');
-
   return {
     action: failed.length === 0 ? 'COMPLETE' : 'REVIEW_FAILURES',
-    succeeded,
+    succeeded: batch.jobs.filter((job) => job.status === 'SUCCESS'),
     failed: failed.map((job) => ({
       jobId: job.jobId,
       phone: job.phone,
       reason: job.failReason,
-      correctedName: job.validatedRecipientName,
+      sentName: job.sentName,
+      registeredName: job.registeredName,
+      nameMismatch: job.nameMatch === false,
     })),
   };
 }
 ```
 
-Persist `batchId`, `jobId`, `status`, `mtnRef`, and `failReason` for reconciliation.
-Do not store either API key in tenant frontend code or application logs.
+Persist `batchId`, `jobId`, `status`, `mtnRef` and `failReason` for reconciliation.
+Never put either API key in frontend code or logs.

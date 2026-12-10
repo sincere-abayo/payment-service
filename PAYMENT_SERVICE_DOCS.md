@@ -1,8 +1,10 @@
-# MTN MoMo Disbursement Platform — Backend Developer Documentation
+# Payment Service — Backend Developer Documentation
 
 > Complete technical reference for backend engineers working on the command-based NestJS payment service.
 
-> Implementation status (April 2026): Auth, Admin tenant-management, disbursement batch intake/status, queue worker processing, MTN callback receiver, outbound tenant webhooks, and tenant query commands are implemented. MTN transfer execution is currently stubbed in optimistic-success mode and will be replaced with full provider integration next.
+> Implementation status (December 2026): Auth, admin tenant management, provider routing, collections, disbursements (recipients-only), withdrawals, wallet-name verification, provider callbacks/status polling and outbound tenant webhooks are live. Providers: **KitovuPay** (live in production for collection, disbursement and withdrawal), **XentriPay**, and **MTN direct** (transfer execution still partial).
+>
+> Tenant-facing docs: `TENANT_DISBURSEMENT_GUIDE.md`, `docs/TENANT_COLLECTION_GUIDE.md`, `docs/TENANT_DISBURSEMENT_STATUS_GUIDE.md`, `TENANT_APPLICATION_GUIDELINE.md`, and the change log `docs/TENANT_API_CHANGES_2026-12.md`.
 
 ---
 
@@ -33,15 +35,17 @@
 
 ## 1. System Overview
 
-This platform is a **multi-tenant payment middleware** that sits between client applications (tenant apps) and the MTN Mobile Money API. Businesses integrate once via API key and use the platform to disburse money to multiple recipients in a single batch request.
+This platform is a **multi-tenant payment middleware** that sits between client applications (tenant apps) and Rwanda mobile money providers (KitovuPay, XentriPay, MTN direct). Businesses integrate once via API key and use the platform to collect from customers and pay out to wallets.
 
 ### What it does
 
-- Accepts a batch disbursement request from a tenant app
-- Splits the batch into individual MTN transfer jobs
-- Processes each job via the MTN MoMo Disbursement API
-- Sends a charge fee transfer to a designated charge receiver
-- Notifies the tenant app of results via webhook
+- **Collections:** requests a Mobile Money payment from a customer (`COL_INIT_8A9B`)
+- **Disbursements:** splits a batch into one payout job per recipient (`DSB_INIT_3C4D`) — recipients only; no sender phone and no charge job
+- **Withdrawals:** single-recipient payout batches (`WDR_INIT_5E6F`)
+- **Wallet verification:** looks up a wallet's registered holder name (`WLT_VERIFY_3K4M`) and, on KitovuPay, refuses payouts whose tenant-supplied name does not match
+- Routes each flow to the provider chosen by `ADM_SETRTE_5I7K` and pins it per batch/collection
+- Confirms results through provider callbacks and status polling
+- Notifies the tenant app of final results via webhook
 
 ### Key design decisions
 
@@ -74,25 +78,28 @@ API Gateway (NestJS MasterController)
   ▼
 Command Handler (inside feature module)
   │
-  ├── [Auth]        ADM_LOGIN_*, ADM_VERIFY2FA_*
-  ├── [Admin]       ADM_REGTNT_*, ADM_GETTNT_*, ADM_UPDTNT_*, ADM_APPROV_*, ADM_REVTNT_*, ADM_GENKEY_*, ADM_REVKEY_*, ADM_REGKEY_*
-  ├── [Tenant]      TNT_LSTBTCH_*, TNT_BTCHSTS_*
-  └── [Disbursement] DSB_INIT_*, DSB_STATUS_*
+  ├── [Auth]         ADM_LOGIN_*, ADM_VERIFY2FA_*
+  ├── [Admin]        ADM_REGTNT_*, ADM_GETTNT_*, ADM_UPDTNT_*, ADM_APPROV_*, ADM_REVTNT_*, ADM_GENKEY_*, ADM_REVKEY_*, ADM_REGKEY_*,
+  │                  ADM_GETRTE_*/ADM_SETRTE_*, ADM_GETKTV_*/ADM_SETKTV_*, ADM_GETXTR_*/ADM_SETXTR_*, ADM_GETMTN_*/ADM_SETMTN_*
+  ├── [Tenant]       TNT_LSTBTCH_*, TNT_BTCHSTS_*
+  ├── [Collection]   COL_INIT_*, COL_STATUS_*, WLT_VERIFY_*
+  └── [Disbursement] DSB_INIT_*, DSB_STATUS_*, WDR_INIT_*, WDR_STATUS_*
         │
         ▼
     DisbursementService
         │
-        ├── Store batch in DB (status: PENDING)
-        ├── Create 6 DisbursementJob rows (5 payouts + 1 charge)
-        └── Enqueue all 6 jobs → BullMQ
+        ├── Store batch in DB (status: PROCESSING, provider pinned)
+        ├── Create one DisbursementJob (PAYOUT) per recipient
+        └── Enqueue jobs → BullMQ "disbursement"
               │
               ▼
           DisbursementProcessor (Worker)
               │
               ├── Pick job from queue
-              ├── Call PaymentProviderService.transfer() → routed provider (mtn | xentry)
-              ├── Provider responds via webhook or status poll
-              └── Update job status → trigger WebhookService
+              ├── PaymentProviderService.transferWithProvider() → pinned provider (kitovupay | xentry | mtn)
+              │     └── KitovuPay: verify wallet name → refuse on mismatch → submit payout
+              ├── Final status via provider callback (→ status lookup) or status poll
+              └── Update job status → WebhookService.dispatchBatchWebhook()
                         │
                         ▼
                   WebhookService
@@ -110,13 +117,14 @@ AppModule
   ├── ThrottlerModule (global)
   ├── BullModule (global)
   ├── PrismaModule (global)
-  ├── QueueModule
-  ├── MtnModule
+  ├── QueueModule            (queues: disbursement, collection, webhook)
+  ├── PaymentProviderModule  (routing, KitovuPay, XentriPay, MTN providers + configs)
   ├── AuthModule      → MasterModule, PrismaModule, JwtModule
-  ├── AdminModule     → MasterModule, PrismaModule
+  ├── AdminModule     → MasterModule, PrismaModule, PaymentProviderModule
   ├── TenantModule    → MasterModule, PrismaModule
-  ├── DisbursementModule → MasterModule, PrismaModule, QueueModule, MtnModule, WebhookModule
-  ├── WebhookModule   → PrismaModule
+  ├── DisbursementModule → MasterModule, PrismaModule, QueueModule, PaymentProviderModule, WebhookModule
+  ├── CollectionModule   → MasterModule, PrismaModule, QueueModule, PaymentProviderModule, WebhookModule
+  ├── WebhookModule   → PrismaModule, QueueModule, PaymentProviderModule
   └── MasterModule    ← (loaded last)
 ```
 
@@ -152,20 +160,36 @@ AppModule
 │   │   └── tenant.module.ts
 │   │
 │   ├── disbursement/
-│   │   ├── disbursement.service.ts       # Batch creation, job splitting
-│   │   ├── disbursement.processor.ts     # BullMQ worker — processes each job
-│   │   ├── disbursement.commands.ts      # Registers DSB_* commands
-│   │   ├── dto/
-│   │   │   └── initiate-disbursement.dto.ts
-│   │   └── disbursement.module.ts
+│   │   ├── disbursement.service.ts       # Batch + withdrawal creation (recipients-only)
+│   │   ├── disbursement.processor.ts     # BullMQ worker — submits payouts, polls status
+│   │   ├── disbursement.commands.ts      # Registers DSB_* and WDR_* commands
+│   │   ├── job-names.ts                  # sentName / registeredName / nameMatch output fields
+│   │   └── name-mismatch-retry.service.ts # XentriPay name-mismatch resubmission
+│   │
+│   ├── collection/
+│   │   ├── collection.service.ts         # COL_INIT / COL_STATUS
+│   │   ├── collection.processor.ts       # Worker — initiates collections, polls status
+│   │   ├── collection.commands.ts
+│   │   └── wallet-verification.commands.ts # WLT_VERIFY_3K4M
+│   │
+│   ├── payment/
+│   │   ├── payment-provider.service.ts   # Provider registry + "is configured" checks
+│   │   ├── provider-routing.service.ts   # ADM_SETRTE routing (collection/disbursement/withdraw)
+│   │   ├── kitovupay/
+│   │   │   ├── kitovupay-config.service.ts # DB-backed baseUrl/apiKey/apiSecret/callbackUrl
+│   │   │   ├── kitovupay.helper.ts       # Signed HTTP client (collect, payout, status, number verification)
+│   │   │   ├── kitovupay.provider.ts     # collect()/transfer() + name check
+│   │   │   └── name-match.ts             # Fuzzy name comparison
+│   │   ├── xentry-pay/                   # XentriPay client/provider/config
+│   │   └── mtn/                          # MTN direct client/provider/config
 │   │
 │   ├── webhook/
-│   │   ├── webhook.service.ts            # Send + retry webhook to tenant
-│   │   └── webhook.module.ts
-│   │
-│   ├── mtn/
-│   │   ├── mtn.service.ts                # MTN MoMo API client (transfer, status)
-│   │   └── mtn.module.ts
+│   │   ├── webhook.service.ts            # Tenant webhook dispatch + delivery
+│   │   ├── webhook.processor.ts          # Worker for the "webhook" queue
+│   │   ├── webhook.xentry.controller.ts  # POST /webhooks/providers/xentripay
+│   │   ├── webhook.kitovupay.controller.ts            # POST /webhooks/providers/kitovupay/disbursement
+│   │   ├── webhook.kitovupay-collection.controller.ts # POST /webhooks/providers/kitovupay/collection
+│   │   └── webhook.controller.ts         # POST /mtn-callback
 │   │
 │   ├── queue/
 │   │   ├── queue.module.ts               # BullMQ queue registration
@@ -303,7 +327,10 @@ npm run start:dev
 | `REDIS_PASSWORD`       | yes      | Redis auth password                                                |
 | `JWT_SECRET`           | yes      | Min 32 chars, random string                                        |
 | `JWT_EXPIRES_IN`       | no       | Default `8h`                                                       |
-| _(provider settings)_  | no       | MTN/Xentry credentials are **not read from env** — configure them in the DB via `ADM_SETMTN_9X1Z`, `ADM_SETXTR_1P3R` and route them via `ADM_SETRTE_5I7K` |
+| _(provider settings)_  | no       | Provider credentials are **not read from env** — configure them in the DB via `ADM_SETKTV_1A2B`, `ADM_SETXTR_1P3R`, `ADM_SETMTN_9X1Z` and route them via `ADM_SETRTE_5I7K` |
+| `KITOVUPAY_NAME_CHECK` | no       | `off` disables the KitovuPay recipient-name mismatch check (default on) |
+| `KITOVUPAY_USER_AGENT` | no       | Overrides the browser-style `User-Agent` sent to KitovuPay (its CDN rejects non-browser agents) |
+| `WITHDRAW_MAX_AMOUNT_RWF` | no    | Maximum single withdrawal, default `10000000` |
 | `ADMIN_EMAIL`          | yes      | Initial admin email (seed)                                         |
 | `ADMIN_PASSWORD`       | yes      | Initial admin password (seed)                                      |
 | `ALLOWED_ORIGINS`      | no       | Comma-separated CORS origins                                       |
@@ -328,7 +355,10 @@ TenantApp ──────────── ApiKey
   │                         (many)
   │                           │
   │                           ├──── DisbursementJob (many)
-  │                           └──── WebhookLog (many)
+  │                           └──── WebhookLog (one per batch)
+  │
+  ├──────────────────── Collection (many)
+  │                           └──── WebhookLog (one per collection)
   │
   └──────────────────── WebhookLog (many)
 ```
@@ -385,12 +415,14 @@ TenantApp ──────────── ApiKey
 | ---------------- | ------------------- | ---------------------------------------------------------------- |
 | `id`             | UUID PK             |                                                                  |
 | `tenantId`       | UUID FK → TenantApp |                                                                  |
+| `idempotencyKey` | String?             | Unique per tenant                                                |
+| `provider`       | Enum                | Provider pinned at creation (`KITOVUPAY \| XENTRY \| MTN \| ITEC`) |
 | `userPseudoId`   | String              | End-user within the tenant app                                   |
-| `senderPhone`    | String              | Source wallet number used to fund all payouts and fees           |
-| `totalAmount`    | Int                 | Sum of all recipient amounts (smallest unit)                     |
-| `totalCharges`   | Int                 | Flat fee for the whole batch                                     |
-| `chargeReceiver` | String              | Phone that receives charge amount (must differ from senderPhone) |
-| `chargeReceiverName` | String (optional) | Registered account name for chargeReceiver (Xentry validates MSISDN names) |
+| `isWithdraw`     | Boolean             | `true` for `WDR_INIT_5E6F` batches                               |
+| `totalAmount`    | Int                 | Sum of all recipient amounts (RWF)                               |
+| `senderPhone`    | String?             | **Deprecated** — `null` on new batches; historical data only     |
+| `totalCharges`   | Int                 | **Deprecated** — `0` on new batches                              |
+| `chargeReceiver` | String?             | **Deprecated** — `null` on new batches                           |
 | `status`         | Enum                | `PENDING \| PROCESSING \| COMPLETED \| PARTIALLY_FAILED`         |
 
 #### `DisbursementJob`
@@ -401,17 +433,37 @@ TenantApp ──────────── ApiKey
 | `batchId`    | UUID FK → DisbursementBatch |                                             |
 | `phone`      | String                      | Recipient phone number                      |
 | `amount`     | Int                         | Amount for this transfer                    |
-| `jobType`    | Enum                        | `PAYOUT \| CHARGE`                          |
+| `jobType`    | Enum                        | `PAYOUT` (`CHARGE` only on batches created before Dec 2026) |
 | `status`     | Enum                        | `QUEUED \| PROCESSING \| SUCCESS \| FAILED` |
-| `mtnRef`     | String?                     | MTN transaction reference from callback     |
+| `mtnRef`     | String?                     | Provider reference (KitovuPay transactionId or 7-digit externalId; XentriPay ref) |
+| `recipientName` | String?                  | Name sent by the tenant (XentriPay may overwrite it with its validated name) |
+| `validatedRecipientName` | String?         | Registered holder name from the provider (KitovuPay verification or XentriPay mismatch) |
+| `telecomProviderId` | String?              | `63510` MTN / `63514` Airtel |
+| `kitovuExternalId` | String? unique        | 7-digit KitovuPay externalId used for status lookups |
+| `nameRetryCount` | Int                     | XentriPay name-mismatch resubmissions used (max 2) |
 | `failReason` | String?                     | Error message if failed                     |
+
+#### `Collection`
+
+| Field              | Type       | Notes |
+| ------------------ | ---------- | ----- |
+| `id`               | UUID PK    | Returned as `collectionId` |
+| `tenantId`         | UUID FK    | |
+| `idempotencyKey`   | String?    | Unique per tenant |
+| `provider`         | Enum       | Pinned at creation |
+| `userPseudoId`, `phone`, `amount` | | Phone stored as `07…` |
+| `status`           | Enum       | `QUEUED \| PROCESSING \| SUCCESS \| FAILED` |
+| `mtnRef`           | String?    | Provider reference, returned to tenants as `providerRef` (KitovuPay: transactionId UUID) |
+| `kitovuExternalId` | String? unique | 6-digit KitovuPay externalId used for status lookups and callbacks |
+| `failReason`       | String?    | |
 
 #### `WebhookLog`
 
 | Field           | Type                        | Notes                                      |
 | --------------- | --------------------------- | ------------------------------------------ |
 | `id`            | UUID PK                     |                                            |
-| `batchId`       | UUID FK → DisbursementBatch |                                            |
+| `batchId`       | UUID? FK → DisbursementBatch | Unique — at most one webhook per batch    |
+| `collectionId`  | UUID? FK → Collection       | Unique — at most one webhook per collection |
 | `tenantId`      | UUID FK → TenantApp         |                                            |
 | `url`           | String                      | Tenant webhook URL at time of send         |
 | `payload`       | Json                        | Full payload sent                          |
@@ -673,19 +725,23 @@ No JWT needed for tenant flows — tenant apiKey identifies tenant while common 
 | `ADM_SETXTR_1P3R`  | ADMIN | ✓   | ✓ (common header) | Set Xentry Pay settings           |
 | `ADM_GETMTN_5T7V`  | ADMIN | ✓   | ✓ (common header) | Get MTN MoMo direct API settings  |
 | `ADM_SETMTN_9X1Z`  | ADMIN | ✓   | ✓ (common header) | Set MTN MoMo direct API settings  |
+| `ADM_GETKTV_3C4D`  | ADMIN | ✓   | ✓ (common header) | Get KitovuPay settings            |
+| `ADM_SETKTV_1A2B`  | ADMIN | ✓   | ✓ (common header) | Set KitovuPay settings            |
 
 #### `ADM_SETRTE_5I7K` — provider routing
 
-Chooses which provider handles collections and disbursements (applies without restart).
-Supported codes in this deployment: `mtn`, `xentry`, `kitovupay`. KitovuPay
-supports disbursement and withdrawal only; do not select it for Collection.
+Chooses which provider handles collections, disbursements and withdrawals (applies
+without restart to new requests; in-flight batches/collections keep their pinned
+provider). Supported codes: `mtn`, `xentry`, `kitovupay` — KitovuPay supports all
+three flows. `collection`, `disbursement` and `withdraw` may be `null` to fall back
+to `default`.
 
 ```json
-// Request body
-{ "default": "xentry", "collection": "mtn", "disbursement": "xentry" }
+// Request body (send all four fields)
+{ "default": "xentry", "collection": "kitovupay", "disbursement": "kitovupay", "withdraw": "kitovupay" }
 
 // Response
-{ "default": "xentry", "collection": "mtn", "disbursement": "xentry" }
+{ "default": "xentry", "collection": "kitovupay", "disbursement": "kitovupay", "withdraw": "kitovupay" }
 ```
 
 > If the stored routing still holds the legacy `itec` value (shared database from the
@@ -694,36 +750,57 @@ supports disbursement and withdrawal only; do not select it for Collection.
 
 #### `ADM_SETKTV_1A2B` — KitovuPay settings
 
-Configure the gateway URL, API key, API secret, and this service's public
-callback endpoint. The default gateway URL is KitovuPay UAT.
+Configure the gateway URL, API key, API secret and this service's public callback
+URL. Only the fields sent are changed. `baseUrl` and `callbackUrl` must be HTTPS.
+
+| Environment | `baseUrl` |
+|---|---|
+| UAT | `https://gateway.uat.kitovupay.com` (default) |
+| Production | `https://gateway.kitovupay.com` (the server's IP must be allowlisted by KitovuPay) |
 
 ```json
 {
-  "baseUrl": "https://gateway.uat.kitovupay.com",
+  "baseUrl": "https://gateway.kitovupay.com",
   "apiKey": "<KITOVUPAY_API_KEY>",
   "apiSecret": "<KITOVUPAY_API_SECRET>",
-  "callbackUrl": "https://payments.example.com/webhooks/providers/kitovupay/disbursement"
+  "callbackUrl": "https://payments.transpip.com/webhooks/providers/kitovupay/disbursement"
 }
 ```
 
-Then route payout flows through the provider while preserving the Collection
-route, for example:
+Set `callbackUrl` to the **disbursement** callback. Collections derive their callback
+by replacing the trailing `/disbursement` with `/collection`
+(`…/webhooks/providers/kitovupay/collection`). Settings are read from the DB on every
+request, so changes apply immediately.
 
-```json
-{
-  "default": "xentry",
-  "collection": "mtn",
-  "disbursement": "kitovupay",
-  "withdraw": "kitovupay"
-}
-```
+How the integration talks to KitovuPay (`src/payment/kitovupay/`):
 
-KitovuPay POST requests use HMAC-SHA256 over compact JSON
-`{"method":"POST","path":"...","body":{...}}`; status GET requests use
-`x-api-key`. A payout is initially `PROCESSING`. The callback only schedules a
-status lookup; the service settles the job from KitovuPay's authenticated
-`GET /merchant-transaction/payment/:externalId` response. The integration
-allocates a unique seven-digit external ID per payout attempt.
+| Operation | Endpoint | Notes |
+|---|---|---|
+| Collection | `POST /merchant-transaction/merchant/collection/mobile_money` | 6-digit `externalId` (`Collection.kitovuExternalId`) |
+| Payout | `POST /merchant-transaction/merchant/disbursement/mobile_money` | 7-digit `externalId` (`DisbursementJob.kitovuExternalId`) |
+| Status | `GET /merchant-transaction/payment/:externalId` | `x-api-key` only; returns `PENDING` / `APPROVED` / `REJECTED` … |
+| Number verification | `POST /merchant-transaction/number_verification` | Registered holder name for MTN/Airtel wallets |
+
+- POST requests are signed: `x-api-timestamp` (ms) and `x-api-signature` =
+  HMAC-SHA256(apiSecret, compact JSON `{"method":"POST","path":"…","body":{…}}`).
+- Every request sends a browser-style `User-Agent` and `Accept: application/json`
+  (KitovuPay's CloudFront rejects non-browser agents; override with
+  `KITOVUPAY_USER_AGENT`).
+- MTN numbers are sent as `250` + 9 digits, Airtel as the 9-digit national number.
+- **Name verification:** before each collection and payout the wallet's registered
+  name is looked up (best effort — a lookup outage falls back to the tenant's
+  name). Collections send the verified name as `sender_account_name`. Payouts send it
+  as `recipient_account_name` and, when the tenant also sent `name`, compare the two
+  with `name-match.ts`; a mismatch throws `KitovuPayNameMismatchError` and the job
+  fails before submission (not retried). Disable with `KITOVUPAY_NAME_CHECK=off`.
+- **Fail-fast:** a non-JSON response below 5xx (wrong `baseUrl`, CDN/IP block) is a
+  definitive client error, so the collection/payout fails immediately with
+  `KitovuPay returned a non-JSON response (HTTP …)`. Non-JSON 5xx stays retryable.
+- Callbacks are unsigned, so they only trigger an authenticated status lookup; they
+  never settle a payment directly. KitovuPay statuses map as
+  `APPROVED/SUCCESSFUL/SUCCESS/COMPLETED` → `SUCCESS`, `REJECTED/FAILED/CANCELLED` → `FAILED`.
+- `mtnRef` keeps KitovuPay's `transactionId` from initiation; it falls back to the
+  externalId only when no transactionId was returned.
 
 #### `ADM_SETXTR_1P3R` — Xentry (XentriPay) settings
 
@@ -793,6 +870,12 @@ allocates a unique seven-digit external ID per payout attempt.
 | ------------------ | ------ | --- | --------------------------------- | ------------------------- |
 | `TNT_LSTBTCH_1A1B` | TENANT | ✗   | ✓ (common header + body `apiKey`) | List tenant's own batches |
 | `TNT_BTCHSTS_2C2D` | TENANT | ✗   | ✓ (common header + body `apiKey`) | Get batch + job statuses  |
+| `WLT_VERIFY_3K4M`  | TENANT | ✗   | ✓ (common header + body `apiKey`) | Wallet registered-name lookup (KitovuPay) |
+| `COL_INIT_8A9B`    | TENANT | ✗   | ✓ (common header + body `apiKey`) | Initiate a collection     |
+| `COL_STATUS_9C0D`  | TENANT | ✗   | ✓ (common header + body `apiKey`) | Collection status         |
+
+All tenant responses return `provider` in lowercase. Request/response details for
+tenants live in the tenant guides listed at the top of this document.
 
 #### `TNT_BTCHSTS_2C2D`
 
@@ -803,17 +886,21 @@ allocates a unique seven-digit external ID per payout attempt.
 // Response
 {
   "batchId": "uuid",
-  "status": "COMPLETED",
-  "totalAmount": 35000,
-  "totalCharges": 500,
+  "status": "PARTIALLY_FAILED",
+  "provider": "kitovupay",
+  "totalAmount": 200,
+  "userPseudoId": "user_abc123",
   "jobs": [
-    { "phone": "07XXXXXXXX", "amount": 2000, "type": "PAYOUT", "status": "SUCCESS", "mtnRef": "xxx" },
-    { "phone": "07XXXXXXXX", "amount": 3000, "type": "PAYOUT", "status": "SUCCESS", "mtnRef": "xxx" },
-    { "phone": "07XXXXXXXX", "amount": 10000, "type": "PAYOUT", "status": "FAILED", "failReason": "Recipient not found" },
-    { "phone": "07XXXXXXXX", "amount": 15000, "type": "PAYOUT", "status": "SUCCESS", "mtnRef": "xxx" },
-    { "phone": "07XXXXXXXX", "amount": 5000, "type": "PAYOUT", "status": "SUCCESS", "mtnRef": "xxx" },
-    { "phone": "07XXXXXXXX", "amount": 500,  "type": "CHARGE", "status": "SUCCESS", "mtnRef": "xxx" }
-  ]
+    { "jobId": "uuid", "phone": "07XXXXXXXX", "amount": 100, "type": "PAYOUT", "status": "SUCCESS",
+      "mtnRef": "2335107", "recipientName": "Alice Uwase", "validatedRecipientName": "Alice Marie UWASE",
+      "sentName": "Alice Uwase", "registeredName": "Alice Marie UWASE", "nameMatch": true, "failReason": null },
+    { "jobId": "uuid", "phone": "07XXXXXXXX", "amount": 100, "type": "PAYOUT", "status": "FAILED",
+      "mtnRef": null, "recipientName": "Alice Uwase", "validatedRecipientName": "Jean UWIMANA",
+      "sentName": "Alice Uwase", "registeredName": "Jean UWIMANA", "nameMatch": false,
+      "failReason": "Recipient name mismatch: \"Alice Uwase\" does not match the wallet's registered holder \"Jean UWIMANA\". Payout not sent; …" }
+  ],
+  "createdAt": "…",
+  "updatedAt": "…"
 }
 ```
 
@@ -825,6 +912,8 @@ allocates a unique seven-digit external ID per payout attempt.
 | ----------------- | ------ | --- | --------------------------------- | ----------------------------- |
 | `DSB_INIT_3C4D`   | TENANT | ✗   | ✓ (common header + body `apiKey`) | Initiate a disbursement batch |
 | `DSB_STATUS_4E5F` | TENANT | ✗   | ✓ (common header + body `apiKey`) | Get batch status by ID        |
+| `WDR_INIT_5E6F`   | TENANT | ✗   | ✓ (common header + body `apiKey`) | Initiate a single withdrawal  |
+| `WDR_STATUS_7G8H` | TENANT | ✗   | ✓ (common header + body `apiKey`) | Withdrawal status (by `batchId`) |
 
 #### `DSB_INIT_3C4D` — Main payment command
 
@@ -832,46 +921,57 @@ allocates a unique seven-digit external ID per payout attempt.
 // Request body
 {
   "apiKey": "momo_live_xxxxxxxxxxxxxxxxxxxx",
-  "idempotencyKey": "idem_20260403_0001",
+  "idempotencyKey": "idem_20261210_0001",
   "userPseudoId": "user_abc123",
-  "senderPhone": "0788000000",
-  "totalAmount": 35000,
-  "totalCharges": 500,
-  "chargeReceiver": "0788000000",
-  "chargeReceiverName": "Jean Bizimana",
+  "totalAmount": 3000,
   "recipients": [
     { "phone": "0781111111", "amount": 2000, "name": "Alice Uwase", "telecomProviderId": "63510" },
-    { "phone": "0782222222", "amount": 3000 },
-    { "phone": "0783333333", "amount": 10000 },
-    { "phone": "0784444444", "amount": 15000 },
-    { "phone": "0785555555", "amount": 5000 }
+    { "phone": "0731234567", "amount": 1000 }
   ]
 }
 
 // Validation rules:
-// - idempotencyKey is required and unique per tenant
-// - senderPhone is required
-// - chargeReceiver is required
-// - senderPhone must be different from chargeReceiver
-// - sum(recipients[].amount) must equal totalAmount
-// - totalCharges > 0
-// - recipients[] min 1 item
-// - recipients[].name is optional (Xentry returns the provider-validated account name)
-// - recipients[].telecomProviderId is optional; when omitted the network is
-//   derived from the phone prefix (078/079 -> 63510 MTN, 072/073 -> 63514 Airtel)
-// - chargeReceiverName is optional but required for Xentry: every MSISDN must send its
-//   registered account name (Xentry rejects with 400 "Correct Registered name is : ...")
+// - idempotencyKey is required and unique per tenant (replay returns the existing batch)
+// - sum(recipients[].amount) must equal totalAmount; recipients[] min 1 item
+// - senderPhone is ignored; totalCharges != 0 or chargeReceiver → 400
+//   "totalCharges/chargeReceiver are no longer supported: add the fee receiver as an entry in recipients"
+// - recipients[].name: required for XentriPay; optional for KitovuPay (verified + compared when sent)
+// - recipients[].telecomProviderId is optional; derived from the prefix
+//   (078/079 -> 63510 MTN, 072/073 -> 63514 Airtel)
 // - fails fast if the routed provider (ADM_SETRTE_5I7K) has no credentials configured
 
 // Response
 {
   "batchId": "uuid",
   "status": "PROCESSING",
-  "provider": "xentry",
-  "jobCount": 6,
-  "message": "Batch accepted. 6 jobs queued (5 payouts + 1 charge)."
+  "provider": "kitovupay",
+  "jobCount": 2,
+  "message": "Batch accepted. 2 payouts queued."
 }
 ```
+
+#### `WDR_INIT_5E6F` — Single withdrawal
+
+Body: `apiKey`, `idempotencyKey` (8–200 chars `[A-Za-z0-9_-]`), `userPseudoId`,
+`phone` (072/073/078/079), `amount` (≤ `WITHDRAW_MAX_AMOUNT_RWF`), optional `name`
+(required for XentriPay) and `telecomProviderId`. Creates a batch with
+`isWithdraw: true`, one `PAYOUT` job, and `senderPhone`/`chargeReceiver` `null`.
+Replaying the key with different details → 409.
+
+#### `COL_INIT_8A9B` — Collection
+
+Body: `apiKey`, `idempotencyKey`, `userPseudoId`, `phone`, `amount` (≥ 100),
+optional `customerName`, `customerEmail`. Returns `collectionId` with status
+`QUEUED`; `CollectionProcessor` initiates it with the pinned provider and polls status
+(30 s → 30 min backoff, 24 h deadline). KitovuPay sends the verified wallet name as
+the payer name, falling back to `customerName`, then `userPseudoId`.
+
+#### `WLT_VERIFY_3K4M` — Wallet verification
+
+Body: `apiKey`, `phone`, optional `telecomProviderId`. Returns
+`{ phone, network, accountName, verified: true }`. Requires KitovuPay to be
+configured (independent of routing). 400 for unsupported numbers / unknown wallets,
+502 when KitovuPay is unavailable.
 
 ---
 
@@ -881,10 +981,10 @@ allocates a unique seven-digit external ID per payout attempt.
 
 > Provider behavior: each batch is pinned to the routed provider (`ADM_SETRTE_5I7K`).
 > A provider rejection fails the job immediately (no optimistic success). When the
-> provider accepts a payout as pending, the job stays `PROCESSING` until either the
-> XentriPay webhook (`POST /webhooks/providers/xentripay`, HMAC-verified over the raw
-> body) or the status-poll fallback (30s → 30min backoff) confirms the final status.
-> Jobs still unconfirmed after 24 hours are marked `FAILED` with an explicit reason.
+> provider accepts a payout as pending, the job stays `PROCESSING` until a provider
+> callback (XentriPay: HMAC-verified and applied; KitovuPay: unsigned, triggers an
+> authenticated status lookup) or the status-poll fallback (30s → 30min backoff)
+> confirms the final status. Jobs still unconfirmed after 24 hours are marked `FAILED`.
 
 ### Step-by-step
 
@@ -894,27 +994,29 @@ allocates a unique seven-digit external ID per payout attempt.
    └── DisbursementService.initiateBatch(payload, context)
 
 2. DisbursementService.initiateBatch()
-  └── Validate idempotencyKey and return existing batch on duplicate key
-   └── Validate: sum(amounts) === totalAmount
-   └── Create DisbursementBatch (status: PENDING)
-   └── Create 5 DisbursementJob rows (type: PAYOUT)
-  └── Create 1 DisbursementJob row  (type: CHARGE, phone: chargeReceiver, amount: totalCharges)
-   └── Update batch status → PROCESSING
-   └── Enqueue all 6 jobs into BullMQ queue "disbursement"
-   └── Return { batchId, status: PROCESSING, jobCount: 6 }
+   └── Validate idempotencyKey and return existing batch on duplicate key
+   └── Reject totalCharges/chargeReceiver; ignore senderPhone
+   └── Validate: sum(amounts) === totalAmount; names required only for XentriPay
+   └── Create DisbursementBatch (status: PROCESSING, provider pinned, senderPhone/chargeReceiver null)
+   └── Create one DisbursementJob per recipient (type: PAYOUT)
+   └── Enqueue jobs into BullMQ queue "disbursement"
+   └── Return { batchId, status: PROCESSING, provider, jobCount }
 
 3. DisbursementProcessor (worker) picks job from queue
-   └── Update job status → PROCESSING
-   └── Call PaymentProviderService.transfer() — routed provider (ADM_SETRTE_5I7K)
-       ├── Provider rejected the transfer → job FAILED (failReason stored)
+   └── Claim job → PROCESSING (KitovuPay: allocate 7-digit kitovuExternalId)
+   └── PaymentProviderService.transferWithProvider() — pinned provider
+       ├── KitovuPay: verify wallet name; mismatch → job FAILED, nothing sent
+       ├── Provider rejected the transfer → job FAILED (XentriPay name mismatch → resubmit, max 2)
        ├── Provider accepted as pending   → keep PROCESSING + schedule status poll
        └── Provider returned terminal     → job SUCCESS immediately
+   └── Store mtnRef and validatedRecipientName (KitovuPay verified name)
 
 4. Final status arrives via either:
    ├── XentriPay webhook POST /webhooks/providers/xentripay (HMAC over raw body, idempotent)
+   ├── KitovuPay callback POST /webhooks/providers/kitovupay/disbursement (→ status lookup)
    └── Status-poll fallback (30s → 30min backoff, 24h deadline → FAILED)
-   └── Updates job terminal status (stores provider-validated recipientName)
-   └── Checks: are all 6 jobs in terminal state?
+   └── Updates job terminal status
+   └── Checks: are all jobs in terminal state?
        ├── Yes → update batch status (COMPLETED or PARTIALLY_FAILED)
        │         → trigger WebhookService.dispatchBatchWebhook(batchId)
        └── No  → wait for remaining callbacks/polls
@@ -969,7 +1071,11 @@ interface DisbursementJobPayload {
   tenantId: string;
   phone: string;
   amount: number;
-  jobType: "PAYOUT" | "CHARGE";
+  jobType: "PAYOUT" | "CHARGE"; // CHARGE only for legacy batches
+  recipientName?: string;
+  telecomProviderId?: string;
+  nameRetryCount?: number;
+  isWithdraw?: boolean;
 }
 ```
 
@@ -1014,7 +1120,32 @@ import { BullMQAdapter } from "@bull-board/api/bullMQAdapter";
 
 ## 12. Webhook & Callback System
 
-> Status: live. `/mtn-callback` endpoint and webhook dispatch persistence are implemented.
+> Status: live. Provider callback endpoints and tenant webhook dispatch are implemented.
+
+### Provider callback endpoints (inbound, public, not behind `x-command`)
+
+| Endpoint | Provider | Handling |
+|---|---|---|
+| `POST /webhooks/providers/xentripay` | XentriPay | HMAC-verified over the raw body; applied idempotently |
+| `POST /webhooks/providers/kitovupay/disbursement` | KitovuPay payouts | Unsigned; finds the job by 7-digit `externalId` and enqueues a status lookup |
+| `POST /webhooks/providers/kitovupay/collection` | KitovuPay collections | Unsigned; finds the collection by 6-digit `externalId` (also accepts `external_transaction_id` / `reference_id`) and enqueues a status lookup |
+| `POST /mtn-callback` | MTN direct | See below |
+
+### When tenants are notified
+
+Tenant webhooks are still sent, **once**, only when the result is final:
+
+| Event | Sent when | Built by |
+|---|---|---|
+| `batch.completed` | Every job of a disbursement batch is `SUCCESS`/`FAILED` | `dispatchBatchWebhook` (also sets batch `COMPLETED`/`PARTIALLY_FAILED`) |
+| `withdrawal.completed` | The withdrawal's job is terminal | `dispatchBatchWebhook` (`isWithdraw: true`) |
+| `collection.completed` | The collection is `SUCCESS`/`FAILED` | `dispatchCollectionWebhook` |
+
+No webhook is sent for intermediate states (`QUEUED`, `PROCESSING`), and nothing is
+sent when the tenant has no `webhookUrl`. `WebhookLog` is unique per batch/collection,
+so a result is delivered at most once (a delivery that exhausted its retries is not
+re-sent automatically). Payloads are **unsigned** and sent with only
+`Content-Type: application/json`; the `fetch` has no timeout yet.
 
 ### MTN callback endpoint
 
@@ -1033,7 +1164,7 @@ Body (from MTN):
 
 ### Webhook payload sent to tenant
 
-After all 6 jobs resolve, the system POSTs to the tenant's `webhookUrl`:
+After all jobs resolve, the system POSTs to the tenant's `webhookUrl`:
 
 ```json
 {
@@ -1041,9 +1172,9 @@ After all 6 jobs resolve, the system POSTs to the tenant's `webhookUrl`:
   "batchId": "uuid",
   "tenantId": "uuid",
   "userPseudoId": "user_abc123",
+  "isWithdraw": false,
   "status": "COMPLETED",
-  "totalAmount": 35000,
-  "totalCharges": 500,
+  "totalAmount": 3000,
   "jobs": [
     {
       "jobId": "uuid",
@@ -1051,20 +1182,23 @@ After all 6 jobs resolve, the system POSTs to the tenant's `webhookUrl`:
       "amount": 2000,
       "type": "PAYOUT",
       "status": "SUCCESS",
-      "mtnRef": "xxx"
-    },
-    {
-      "jobId": "uuid",
-      "phone": "0788000000",
-      "amount": 500,
-      "type": "CHARGE",
-      "status": "SUCCESS",
-      "mtnRef": "xxx"
+      "mtnRef": "2335107",
+      "recipientName": "Alice Uwase",
+      "validatedRecipientName": "Alice Marie UWASE",
+      "sentName": "Alice Uwase",
+      "registeredName": "Alice Marie UWASE",
+      "nameMatch": true,
+      "telecomProviderId": "63510",
+      "failReason": null
     }
   ],
-  "timestamp": "2025-01-01T00:00:00.000Z"
+  "timestamp": "2026-12-10T00:00:00.000Z"
 }
 ```
+
+Collection payload (`collection.completed`): `collectionId`, `tenantId`,
+`userPseudoId`, `phone`, `amount`, `status`, `provider`, `providerRef`,
+`failReason`, `timestamp`.
 
 ### Retry logic
 
@@ -1229,6 +1363,10 @@ await this.prisma.adminAction.create({
 | `Tenant account is not active` | Tenant suspended/pending    | Contact admin                              |
 | `Insufficient permissions`     | Wrong role for command      | Check command roles                        |
 | `totalAmount must equal sum`   | Payload math error          | Sum recipients matches totalAmount         |
+| `totalCharges/chargeReceiver are no longer supported…` | Tenant still sends charge fields | Move the fee into `recipients` |
+| `KitovuPay is selected but not configured…` | Routed to KitovuPay without credentials | Run `ADM_SETKTV_1A2B` |
+| `KitovuPay returned a non-JSON response (HTTP 403…)` (job `failReason`) | Wrong `baseUrl` or server IP not allowlisted | Fix `ADM_SETKTV_1A2B` / ask KitovuPay to allowlist |
+| `Recipient name mismatch: …` (job `failReason`) | Tenant name ≠ wallet holder (KitovuPay) | Tenant confirms number/name and resubmits |
 
 ---
 
@@ -1435,13 +1573,21 @@ MTN MoMo Disbursement Platform
   │   ├── ADM_GETRTE_3E5G
   │   └── ADM_SETRTE_5I7K
   ├── Providers - Credentials
+  │   ├── ADM_GETKTV_3C4D
+  │   ├── ADM_SETKTV_1A2B
   │   ├── ADM_GETXTR_7M9O
   │   ├── ADM_SETXTR_1P3R
   │   ├── ADM_GETMTN_5T7V
   │   └── ADM_SETMTN_9X1Z
+  ├── Collection
+  │   ├── WLT_VERIFY_3K4M
+  │   ├── COL_INIT_8A9B
+  │   └── COL_STATUS_9C0D
   ├── Disbursement
   │   ├── DSB_INIT_3C4D
-  │   └── DSB_STATUS_4E5F
+  │   ├── DSB_STATUS_4E5F
+  │   ├── WDR_INIT_5E6F
+  │   └── WDR_STATUS_7G8H
   └── Tenant
       ├── TNT_LSTBTCH_1A1B
       └── TNT_BTCHSTS_2C2D
@@ -1504,15 +1650,18 @@ if (res.data.preAuthToken) {
 6. ADM_APPROV_6K7L        → approve tenant
 7. ADM_GENKEY_9Q0R        → generate raw tenant API key
 8. ADM_REGKEY_6E7F        → rotate tenant API key (optional)
-9. DSB_INIT_3C4D          → initiate batch (common x-api-key header + tenant apiKey in body)
-10. DSB_STATUS_4E5F       → poll status
-11. TNT_LSTBTCH_1A1B      → list tenant batches
-12. TNT_BTCHSTS_2C2D      → fetch tenant batch/job status
+9. ADM_SETKTV_1A2B        → configure KitovuPay (baseUrl, keys, disbursement callbackUrl)
+10. ADM_SETRTE_5I7K       → route collection/disbursement/withdraw
+11. WLT_VERIFY_3K4M       → look up a wallet's registered name
+12. COL_INIT_8A9B → COL_STATUS_9C0D   → collection (approve the prompt on the phone)
+13. DSB_INIT_3C4D → DSB_STATUS_4E5F   → payout batch (try one correct and one wrong name)
+14. WDR_INIT_5E6F → WDR_STATUS_7G8H   → withdrawal (status by batchId)
+15. TNT_LSTBTCH_1A1B / TNT_BTCHSTS_2C2D → tenant batch queries
 
 Next-phase flow:
-13. wire full MTN transfer integration (OAuth + requestToPay/transfer) on top of the DB-backed MTN settings
+16. wire full MTN transfer integration (OAuth + requestToPay/transfer) on top of the DB-backed MTN settings
 ```
 
 ---
 
-_Last updated: April 2026 — scope aligned with current implementation (Auth + Admin + Disbursement + Tenant query commands live; full MTN API integration planned)._
+_Last updated: December 2026 — KitovuPay collection/disbursement/withdrawal live in production, recipients-only payouts, wallet-name verification and mismatch check, lowercase tenant `provider`; full MTN API integration planned._
