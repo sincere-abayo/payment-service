@@ -33,6 +33,7 @@ import { KitovuPayProvider } from './kitovupay/kitovupay.provider';
     XentryPayHelper,
     KitovuPayConfigService,
     KitovuPayHelper,
+    KitovuPayProvider,
   ],
 })
 export class PaymentProviderModule {}

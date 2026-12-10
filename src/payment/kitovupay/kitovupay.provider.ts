@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { MoneyMovementInput, MoneyMovementResult, PaymentProvider, PaymentProviderName } from '../payment-provider.types';
 import { KitovuPayConfigService } from './kitovupay-config.service';
 import { KitovuPayHelper, KitovuPayHttpError } from './kitovupay.helper';
@@ -15,6 +15,7 @@ type KitovuInitiationResponse = {
 @Injectable()
 export class KitovuPayProvider implements PaymentProvider {
   readonly name = PaymentProviderName.KITOVUPAY;
+  private readonly logger = new Logger(KitovuPayProvider.name);
 
   constructor(
     private readonly helper: KitovuPayHelper,
@@ -29,8 +30,10 @@ export class KitovuPayProvider implements PaymentProvider {
       throw new Error('A unique six-digit KitovuPay collection externalId was not allocated.');
     }
     const externalId = input.providerExternalId!;
+    const accountNumber = this.formatAccountNumber(rail, input.phone);
+    const verifiedName = await this.lookupName(rail, accountNumber);
     // KitovuPay rejects symbols in the payer name/description (the MoMo prompt may not appear).
-    const senderName = (input.customerName ?? '').replace(/[^\p{L}\p{N} ]/gu, ' ').replace(/\s+/g, ' ').trim();
+    const senderName = this.plainName(verifiedName || input.customerName);
     if (!senderName) throw new BadRequestException('Customer name is required for KitovuPay collections.');
 
     const request = {
@@ -38,7 +41,7 @@ export class KitovuPayProvider implements PaymentProvider {
       payment_rail: rail,
       sender_account_issuer: rail,
       sender_account_name: senderName,
-      sender_account_number: this.formatAccountNumber(rail, input.phone),
+      sender_account_number: accountNumber,
       description: `Payment ${externalId}`,
       callbackUrl: this.collectionCallbackUrl(settings.callbackUrl),
       externalId,
@@ -97,16 +100,23 @@ export class KitovuPayProvider implements PaymentProvider {
     const settings = await this.config.get();
     if (!settings.callbackUrl) throw new Error('KitovuPay callbackUrl is not configured.');
     const rail = this.resolveRail(input.providerCode, input.phone);
-    if (!input.recipientName?.trim()) throw new BadRequestException('Recipient name is required for KitovuPay disbursements.');
     if (!/^\d{7}$/.test(input.providerExternalId ?? '')) throw new Error('A unique seven-digit KitovuPay externalId was not allocated.');
     const externalId = input.providerExternalId!;
 
     const recipientNumber = this.formatAccountNumber(rail, input.phone);
+    const verifiedName = await this.lookupName(rail, recipientNumber);
+    const recipientName = (verifiedName || input.recipientName)?.trim();
+    const validated = verifiedName ? { validatedAccountName: verifiedName } : {};
+    if (!recipientName) {
+      throw new BadRequestException(
+        'Recipient name is required for KitovuPay disbursements when the wallet name cannot be verified.',
+      );
+    }
     const request = {
       amount: input.amount,
       payment_rail: rail,
       recipient_account_issuer: rail,
-      recipient_account_name: input.recipientName.trim(),
+      recipient_account_name: recipientName,
       recipient_account_number: recipientNumber,
       description: `Disbursement ${externalId}`,
       callbackUrl: settings.callbackUrl,
@@ -117,23 +127,51 @@ export class KitovuPayProvider implements PaymentProvider {
       response = await this.helper.initiateDisbursement(request) as typeof response;
     } catch (initiationError) {
       const reconciled = await this.reconcile(externalId);
-      if (reconciled) return reconciled;
+      if (reconciled) return { ...reconciled, ...validated };
       if (!(initiationError instanceof KitovuPayHttpError) || initiationError.statusCode >= 500) {
-        return { referenceId: externalId, provider: this.name, pending: true };
+        return { referenceId: externalId, provider: this.name, pending: true, ...validated };
       }
       throw initiationError;
     }
 
     if (response.success !== true) {
       const reconciled = await this.reconcile(externalId);
-      if (reconciled) return reconciled;
+      if (reconciled) return { ...reconciled, ...validated };
       if (response.error === 'DUPLICATE_EXTERNAL_ID' || response.error === 'NETWORK_ERROR') {
-        return { referenceId: externalId, provider: this.name, pending: true };
+        return { referenceId: externalId, provider: this.name, pending: true, ...validated };
       }
       throw new Error(`KitovuPay disbursement rejected: ${response.message || response.error || 'unsuccessful response'}`);
     }
     const referenceId = response.transactionId || response.data?.transactionId || externalId;
-    return { referenceId, provider: this.name, pending: true };
+    return { referenceId, provider: this.name, pending: true, ...validated };
+  }
+
+  /**
+   * Registered holder name of a Rwanda mobile-money wallet, for tenants to
+   * confirm a number before paying or collecting. Throws when the wallet
+   * cannot be verified.
+   */
+  async verifyWalletName(phone: string, providerCode?: string): Promise<{ name: string; rail: 'mtn' | 'airtel' }> {
+    const rail = this.resolveRail(providerCode, phone);
+    const name = await this.helper.verifyMobileMoney(rail, this.formatAccountNumber(rail, phone));
+    if (!name) throw new BadRequestException('Wallet could not be verified: no registered name was returned.');
+    return { name, rail };
+  }
+
+  /** Best-effort lookup: a verification outage must not block payments, so
+   * failures fall back to the name the tenant supplied. */
+  private async lookupName(rail: 'mtn' | 'airtel', accountNumber: string): Promise<string | undefined> {
+    try {
+      return await this.helper.verifyMobileMoney(rail, accountNumber);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`KitovuPay number verification failed for ${rail} wallet ending ${accountNumber.slice(-3)}: ${reason}`);
+      return undefined;
+    }
+  }
+
+  private plainName(value: string | undefined): string {
+    return (value ?? '').replace(/[^\p{L}\p{N} ]/gu, ' ').replace(/\s+/g, ' ').trim();
   }
 
   private async reconcile(externalId: string): Promise<MoneyMovementResult | null> {

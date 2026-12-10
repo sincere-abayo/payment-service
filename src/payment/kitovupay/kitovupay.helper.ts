@@ -15,6 +15,19 @@ const KITOVUPAY_USER_AGENT =
   process.env.KITOVUPAY_USER_AGENT?.trim() ||
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 
+type KitovuPayVerification = {
+  success?: boolean;
+  account_name?: unknown;
+  account_holder_name?: unknown;
+  data?: {
+    displayName?: unknown;
+    account_name?: unknown;
+    account_holder_name?: unknown;
+    given_name?: unknown;
+    family_name?: unknown;
+  };
+};
+
 export class KitovuPayHttpError extends Error {
   constructor(message: string, readonly statusCode: number) {
     super(message);
@@ -32,6 +45,30 @@ export class KitovuPayHelper {
 
   async initiateCollection(body: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.request('POST', '/merchant-transaction/merchant/collection/mobile_money', body) as Promise<Record<string, unknown>>;
+  }
+
+  /** Looks up the registered holder name of a mobile-money wallet. */
+  async verifyMobileMoney(rail: 'mtn' | 'airtel', accountNumber: string): Promise<string | undefined> {
+    const response = (await this.request('POST', '/merchant-transaction/number_verification', {
+      payment_rail: rail,
+      account_issuer: rail,
+      account_number: accountNumber,
+    })) as KitovuPayVerification;
+    if (response.success === false) return undefined;
+    const data = response.data ?? {};
+    const joined = [data.given_name, data.family_name]
+      .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+      .map((part) => part.trim())
+      .join(' ');
+    const name = [
+      response.account_name,
+      response.account_holder_name,
+      data.displayName,
+      data.account_name,
+      data.account_holder_name,
+      joined,
+    ].find((value): value is string => typeof value === 'string' && value.trim() !== '');
+    return name?.trim().replace(/\s+/g, ' ');
   }
 
   async checkStatus(externalId: string): Promise<KitovuPayStatus> {

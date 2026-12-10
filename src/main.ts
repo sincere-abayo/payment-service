@@ -124,6 +124,11 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
     apiKey: 'momo_live_xxxxxxxxxxxxxxxxxxxx',
     collectionId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
   },
+  WLT_VERIFY_3K4M: {
+    apiKey: 'momo_live_xxxxxxxxxxxxxxxxxxxx',
+    phone: '0781111111',
+    // telecomProviderId is optional: 078/079 → 63510 (MTN), 072/073 → 63514 (Airtel)
+  },
   TNT_LSTBTCH_1A1B: {
     apiKey: 'momo_live_xxxxxxxxxxxxxxxxxxxx',
     limit: 20,
@@ -429,6 +434,12 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     phone: '0781111111',
     amount: 500,
     message: 'Collection accepted and queued for processing.',
+  },
+  WLT_VERIFY_3K4M: {
+    phone: '0781111111',
+    network: 'mtn',
+    accountName: 'Alice Uwase',
+    verified: true,
   },
   COL_STATUS_9C0D: {
     collectionId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',

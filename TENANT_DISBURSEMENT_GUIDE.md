@@ -336,8 +336,13 @@ when its status is `COMPLETED` or `PARTIALLY_FAILED`.
 ## 6. KitovuPay-specific rules
 
 KitovuPay is available for mobile-money disbursements when `disbursement` is
-routed to `kitovupay`. `name` is required for every recipient and
-`chargeReceiverName` is required for the charge receiver when `totalCharges` > 0. Rwanda MTN (`078`/`079`)
+routed to `kitovupay`. `name` and `chargeReceiverName` are optional: before each
+payout the service looks up the wallet's registered holder name with KitovuPay
+number verification and pays using that name. The verified name is returned per
+job as `validatedRecipientName`; your `name` is kept in `recipientName` and is only
+used if verification is unavailable. To show the holder name to a user before they
+confirm, call `WLT_VERIFY_3K4M` with `{ "apiKey": "<TENANT_KEY>", "phone": "07…" }`
+— it returns `{ "phone", "network": "mtn"|"airtel", "accountName", "verified": true }`. Rwanda MTN (`078`/`079`)
 and Airtel (`072`/`073`) are supported; the service formats each number for the
 selected rail. Bank-of-Kigali payouts are not exposed by the current tenant API.
 

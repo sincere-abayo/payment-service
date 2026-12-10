@@ -133,8 +133,9 @@ export class DisbursementService {
 
     // Xentry validates wallet account names during payout initiation. Reject a
     // nameless request before it creates queued jobs that Xentry would reject.
-    if (providerName === PaymentProviderName.XENTRY || providerName === PaymentProviderName.KITOVUPAY) {
-      const providerLabel = providerName === PaymentProviderName.XENTRY ? 'Xentry' : 'KitovuPay';
+    // KitovuPay looks up the registered wallet name itself, so names are optional.
+    if (providerName === PaymentProviderName.XENTRY) {
+      const providerLabel = 'Xentry';
       recipients.forEach((recipient, index) => {
         if (!recipient.name) {
           throw new BadRequestException(
@@ -400,10 +401,10 @@ export class DisbursementService {
     }
 
     const providerName = await this.paymentProviders.assertProviderConfigured('withdraw', tenantId);
-    if ((providerName === PaymentProviderName.XENTRY || providerName === PaymentProviderName.KITOVUPAY) && !name) {
-      const providerLabel = providerName === PaymentProviderName.XENTRY ? 'Xentry' : 'KitovuPay';
+    // KitovuPay looks up the registered wallet name itself, so only Xentry needs it.
+    if (providerName === PaymentProviderName.XENTRY && !name) {
       throw new BadRequestException(
-        `name is required for ${providerLabel} withdrawals and must match the recipient's registered wallet account name`,
+        `name is required for Xentry withdrawals and must match the recipient's registered wallet account name`,
       );
     }
     // The wallet network is derived from the MSISDN prefix (078/079 → MTN,

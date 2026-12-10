@@ -7,10 +7,11 @@ import { WebhookModule } from '../webhook/webhook.module';
 import { CollectionCommands } from './collection.commands';
 import { CollectionProcessor } from './collection.processor';
 import { CollectionService } from './collection.service';
+import { WalletVerificationCommands } from './wallet-verification.commands';
 
 @Module({
   imports: [MasterModule, PaymentProviderModule, PrismaModule, QueueModule, WebhookModule],
-  providers: [CollectionService, CollectionCommands, CollectionProcessor],
+  providers: [CollectionService, CollectionCommands, CollectionProcessor, WalletVerificationCommands],
   exports: [CollectionService],
 })
 export class CollectionModule {}

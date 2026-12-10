@@ -116,8 +116,12 @@ export class DisbursementProcessor extends WorkerHost {
           status: terminalStatus,
           mtnRef: transfer.referenceId,
           failReason: null,
+          // KitovuPay: keep the tenant's name and expose the verified wallet name
+          // separately. Xentry: existing behaviour adopts its validated name.
           ...(transfer.validatedAccountName
-            ? { recipientName: transfer.validatedAccountName }
+            ? transfer.provider === PaymentProviderName.KITOVUPAY
+              ? { validatedRecipientName: transfer.validatedAccountName }
+              : { recipientName: transfer.validatedAccountName }
             : {}),
         },
       });
