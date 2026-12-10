@@ -851,7 +851,7 @@ export class AdminService {
       note: `baseUrl=${config.baseUrl}`,
     });
 
-    return config;
+    return { ...config, apiKey: this.maskSecret(config.apiKey), webhookSecret: this.maskSecret(config.webhookSecret) };
   }
 
   async setXentryPayConfig(
@@ -872,8 +872,8 @@ export class AdminService {
 
     const result = await this.xentryPayConfigService.upsert({
       baseUrl: optionalString(payload.baseUrl, 'baseUrl'),
-      apiKey: optionalString(payload.apiKey, 'apiKey'),
-      webhookSecret: optionalString(payload.webhookSecret, 'webhookSecret'),
+      apiKey: this.unlessMasked(optionalString(payload.apiKey, 'apiKey')),
+      webhookSecret: this.unlessMasked(optionalString(payload.webhookSecret, 'webhookSecret')),
     });
 
     const mask = (value: string) => (value ? `***${value.slice(-4)}` : '(unset)');
@@ -884,7 +884,7 @@ export class AdminService {
       note: `baseUrl=${result.baseUrl}, apiKey=${mask(result.apiKey)}, webhookSecret=${mask(result.webhookSecret)}`,
     });
 
-    return result;
+    return { ...result, apiKey: this.maskSecret(result.apiKey), webhookSecret: this.maskSecret(result.webhookSecret) };
   }
 
   async getMtnPayConfig(adminId: string): Promise<MtnSettingsView> {
@@ -897,7 +897,7 @@ export class AdminService {
       note: `baseUrl=${config.baseUrl || '(unset)'}, environment=${config.environment}`,
     });
 
-    return config;
+    return this.maskMtn(config);
   }
 
   async setMtnPayConfig(adminId: string, payload: MtnSettingsInput): Promise<MtnSettingsView> {
@@ -905,7 +905,12 @@ export class AdminService {
       throw new BadRequestException('environment must be one of: sandbox, production');
     }
 
-    const result = await this.mtnPayConfigService.upsert(payload);
+    const result = await this.mtnPayConfigService.upsert({
+      ...payload,
+      subscriptionKey: this.unlessMasked(payload.subscriptionKey),
+      apiUser: this.unlessMasked(payload.apiUser),
+      apiKey: this.unlessMasked(payload.apiKey),
+    });
 
     const mask = (value: string) => (value ? `***${value.slice(-4)}` : '(unset)');
     await this.logAction(adminId, {
@@ -921,7 +926,7 @@ export class AdminService {
       ].join(', '),
     });
 
-    return result;
+    return this.maskMtn(result);
   }
 
   async getKitovuPayConfig(adminId: string): Promise<KitovuPaySettings> {
@@ -932,7 +937,7 @@ export class AdminService {
       targetId: 'main',
       note: `baseUrl=${config.baseUrl}, callbackUrl=${config.callbackUrl || '(unset)'}`,
     });
-    return config;
+    return { ...config, apiKey: this.maskSecret(config.apiKey), apiSecret: this.maskSecret(config.apiSecret) };
   }
 
   async setKitovuPayConfig(
@@ -953,8 +958,8 @@ export class AdminService {
     };
     const result = await this.kitovuPayConfigService.upsert({
       baseUrl: optionalString(payload.baseUrl, 'baseUrl'),
-      apiKey: optionalString(payload.apiKey, 'apiKey'),
-      apiSecret: optionalString(payload.apiSecret, 'apiSecret'),
+      apiKey: this.unlessMasked(optionalString(payload.apiKey, 'apiKey')),
+      apiSecret: this.unlessMasked(optionalString(payload.apiSecret, 'apiSecret')),
       callbackUrl: optionalString(payload.callbackUrl, 'callbackUrl'),
       collectionWalletId: optionalString(payload.collectionWalletId, 'collectionWalletId'),
       disbursementWalletId: optionalString(payload.disbursementWalletId, 'disbursementWalletId'),
@@ -966,7 +971,7 @@ export class AdminService {
       targetId: 'main',
       note: `baseUrl=${result.baseUrl}, callbackUrl=${result.callbackUrl || '(unset)'}, apiKey=${mask(result.apiKey)}, apiSecret=${mask(result.apiSecret)}, collectionWalletId=${result.collectionWalletId || '(unset)'}, disbursementWalletId=${result.disbursementWalletId || '(unset)'}`,
     });
-    return result;
+    return { ...result, apiKey: this.maskSecret(result.apiKey), apiSecret: this.maskSecret(result.apiSecret) };
   }
 
   /**
@@ -1073,6 +1078,26 @@ export class AdminService {
     } finally {
       this.walletTransferInFlight = false;
     }
+  }
+
+  /** Secrets are never returned in full: `***` + last 4 characters. */
+  private maskMtn(config: MtnSettingsView): MtnSettingsView {
+    return {
+      ...config,
+      subscriptionKey: this.maskSecret(config.subscriptionKey),
+      apiUser: this.maskSecret(config.apiUser),
+      apiKey: this.maskSecret(config.apiKey),
+    };
+  }
+
+  private maskSecret(value: string): string {
+    return value ? `***${value.slice(-4)}` : '';
+  }
+
+  /** The dashboard may echo a masked value back on save; treat it as
+   * "unchanged" so it never overwrites the real secret. */
+  private unlessMasked(value: string | undefined): string | undefined {
+    return value !== undefined && value.startsWith('***') ? undefined : value;
   }
 
   private createRawApiKey(): string {

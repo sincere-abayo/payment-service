@@ -858,9 +858,16 @@ and cannot be passed in the request.
   "webhookSecret": "whsec_xxxxxxxxxxxxxxxxxxxx"
 }
 
-// Response — secrets are returned raw to admins; audit logs mask them
-{ "baseUrl": "https://merchant.test.xentripay.com", "apiKey": "...", "webhookSecret": "..." }
+// Response — secrets are masked (`***` + last 4 chars)
+{ "baseUrl": "https://merchant.test.xentripay.com", "apiKey": "***xxxx", "webhookSecret": "***xxxx" }
 ```
+
+> **Secrets are never returned in full.** All provider GET/SET commands
+> (`ADM_GETXTR/SETXTR`, `ADM_GETMTN/SETMTN`, `ADM_GETKTV/SETKTV`) return API keys,
+> secrets, MTN `apiUser`/`subscriptionKey` and webhook secrets as `***` + last 4
+> characters. Sending a masked value (anything starting with `***`) back in a SET
+> request is ignored and keeps the stored secret, so a dashboard can round-trip the
+> form safely.
 
 #### `ADM_SETMTN_9X1Z` — MTN MoMo direct settings
 
