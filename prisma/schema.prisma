@@ -174,10 +174,10 @@ model DisbursementBatch {
   idempotencyKey String?
   provider       PaymentProvider   @default(ITEC)
   userPseudoId   String
-  senderPhone    String
+  senderPhone    String?
   totalAmount    Int
   totalCharges   Int
-  chargeReceiver String
+  chargeReceiver String?
   providerFee    Int               @default(0)
   totalCharged   Int               @default(0)
   status         BatchStatus       @default(PENDING)

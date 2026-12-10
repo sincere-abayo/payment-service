@@ -14,7 +14,8 @@ Your backend ──POST / (x-command)──▶ Payment Service ──▶ XentriP
      └── DSB_STATUS_4E5F (poll) ────────▶│   (recommended primary mechanism)
 ```
 
-- One API call creates a **batch**: N payout jobs (`PAYOUT`) + 1 fee job (`CHARGE`).
+- One API call creates a **batch**: N payout jobs (`PAYOUT`), plus 1 fee job (`CHARGE`)
+  only when you send `totalCharges` > 0. Payouts are funded from the provider wallet.
 - The service submits jobs to XentriPay asynchronously (queue), then polls the provider
   (first check ~30 s, exponential backoff up to 30 min, hard deadline 24 h).
 - You track progress by polling `DSB_STATUS_4E5F`, optionally receiving a
@@ -84,11 +85,11 @@ Always branch on `success`, and use `message` for operator-facing diagnostics.
 | `apiKey` | string | ✅ | Your tenant key |
 | `idempotencyKey` | string | ✅ | Unique per batch attempt (see §8) |
 | `userPseudoId` | string | ✅ | Your reference for the end user/order |
-| `senderPhone` | string | ✅ | Must differ from `chargeReceiver` |
+| `senderPhone` | string | ⬜ | Optional reference only — money is paid from the provider wallet, not this phone. If sent with a charge, must differ from `chargeReceiver` |
 | `totalAmount` | int | ✅ | **Positive integer**, must equal Σ recipient amounts |
-| `totalCharges` | int | ✅ | **Positive integer (≥ 1)** — always creates a charge job |
-| `chargeReceiver` | string | ✅ | Phone receiving the fee payout |
-| `chargeReceiverName` | string | ⬜ | Registered MoMo name of `chargeReceiver` (required in practice by Xentry — see §5) |
+| `totalCharges` | int | ⬜ | Whole number ≥ 0, default `0`. When > 0 a charge job pays this amount to `chargeReceiver`; when 0 or omitted, no charge job is created |
+| `chargeReceiver` | string | ⬜ | Phone receiving the fee payout — **required when `totalCharges` > 0**, ignored otherwise |
+| `chargeReceiverName` | string | ⬜ | Registered MoMo name of `chargeReceiver` — required for Xentry/KitovuPay when `totalCharges` > 0 (see §5) |
 | `recipients` | array | ✅ | Non-empty, see below |
 
 **Each recipient**
@@ -100,7 +101,28 @@ Always branch on `success`, and use `message` for operator-facing diagnostics.
 | `name` | string | ⬜ | Registered MoMo account name (strongly recommended — see §5) |
 | `telecomProviderId` | string | ⬜ | Provider code, e.g. `"63510"` (MTN) / `"63514"` (Airtel); derived from the phone prefix when omitted |
 
-**Example**
+**Example — recipients only (no charge)**
+
+```bash
+curl -X POST https://payments.transpip.com/ \
+  -H 'Content-Type: application/json' \
+  -H 'x-api-key: <SERVICE_KEY>' \
+  -H 'x-command: DSB_INIT_3C4D' \
+  -d '{
+    "apiKey": "<TENANT_KEY>",
+    "idempotencyKey": "order_20261210_0001",
+    "userPseudoId": "user_abc123",
+    "totalAmount": 1000,
+    "recipients": [
+      { "phone": "0791963569", "amount": 500, "name": "Terah UWAWE" },
+      { "phone": "0784424423", "amount": 500, "name": "Amani FADHILI" }
+    ]
+  }'
+```
+
+Response `data`: `"jobCount": 2`, `"message": "Batch accepted. 2 jobs queued (2 payouts)."`
+
+**Example — with a charge job**
 
 ```bash
 curl -X POST https://payments.transpip.com/ \
@@ -136,7 +158,7 @@ curl -X POST https://payments.transpip.com/ \
 }
 ```
 
-`jobCount` = recipients + 1 charge job. The provider is pinned at creation time by
+`jobCount` = recipients, + 1 when a charge job was created. The provider is pinned at creation time by
 the deployment's routing config (currently `xentry` for disbursement).
 
 **Idempotent replay** — same tenant + same `idempotencyKey` returns the original
@@ -315,7 +337,7 @@ when its status is `COMPLETED` or `PARTIALLY_FAILED`.
 
 KitovuPay is available for mobile-money disbursements when `disbursement` is
 routed to `kitovupay`. `name` is required for every recipient and
-`chargeReceiverName` is required for the charge receiver. Rwanda MTN (`078`/`079`)
+`chargeReceiverName` is required for the charge receiver when `totalCharges` > 0. Rwanda MTN (`078`/`079`)
 and Airtel (`072`/`073`) are supported; the service formats each number for the
 selected rail. Bank-of-Kigali payouts are not exposed by the current tenant API.
 
@@ -365,9 +387,10 @@ Content-Type: application/json
 
 | message |
 |---|
-| `idempotencyKey is required` / `userPseudoId is required` / `senderPhone is required` / `chargeReceiver is required` |
+| `idempotencyKey is required` / `userPseudoId is required` |
+| `senderPhone is required` (sent but empty/not a string) / `chargeReceiver is required` (when `totalCharges` > 0) |
 | `senderPhone and chargeReceiver must be different` |
-| `totalAmount must be a positive integer` / `totalCharges must be a positive integer` |
+| `totalAmount must be a positive integer` / `totalCharges must be a whole number of 0 or more` |
 | `recipients must be a non-empty array` |
 | `recipients[0] must include phone and positive integer amount` |
 | `recipients[0].name must be a non-empty string when provided` |
@@ -458,7 +481,7 @@ async function waitForBatch(batchId, apiKey, { timeoutMs = 24 * 3600_000 } = {})
 
 | Command | Purpose |
 |---|---|
-| `DSB_INIT_3C4D` | Create payout batch (N payouts + 1 charge) |
+| `DSB_INIT_3C4D` | Create payout batch (N payouts, + 1 charge when `totalCharges` > 0) |
 | `DSB_STATUS_4E5F` | Batch status with per-job detail |
 | `TNT_BTCHSTS_2C2D` | Batch status (alias, same shape) |
 | `TNT_LSTBTCH_1A1B` | List your batches (paginated) |

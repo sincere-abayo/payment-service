@@ -82,11 +82,10 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
     apiKey: 'momo_live_xxxxxxxxxxxxxxxxxxxx',
     idempotencyKey: 'idem_20260403_0001',
     userPseudoId: 'user_abc123',
-    senderPhone: '0788000000',
     totalAmount: 35000,
-    totalCharges: 500,
-    chargeReceiver: '0789000000',
-    chargeReceiverName: 'Jean Bizimana',
+    // Optional: senderPhone is reference only (payouts are funded from the
+    // provider wallet). Add totalCharges > 0 with chargeReceiver and
+    // chargeReceiverName to also pay a fee job; omit them for payouts only.
     recipients: [
       { phone: '0781111111', amount: 2000, name: 'Alice Uwase', telecomProviderId: '63510' },
       { phone: '0782222222', amount: 3000 },
@@ -357,8 +356,8 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     batchId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
     status: 'PROCESSING',
     provider: 'xentry',
-    jobCount: 6,
-    message: 'Batch accepted. 6 jobs queued (5 payouts + 1 charge).',
+    jobCount: 5,
+    message: 'Batch accepted. 5 jobs queued (5 payouts).',
   },
   DSB_STATUS_4E5F: {
     batchId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
