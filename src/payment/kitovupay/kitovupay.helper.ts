@@ -132,8 +132,17 @@ export class KitovuPayHelper {
       // so callers fail fast instead of polling for 24 hours. A 5xx non-JSON body
       // (gateway outage page) stays retryable because the outcome is unknown.
       const status = response.status >= 500 ? response.status : response.ok ? 422 : response.status;
+      // Include a short plain-text excerpt so a CDN/WAF block page can be told
+      // apart from an application error without shell access to the server.
+      const excerpt = text
+        .replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 200);
+      const servedBy = [response.headers.get('server'), response.headers.get('x-cache')].filter(Boolean).join(', ');
       throw new KitovuPayHttpError(
-        `KitovuPay returned a non-JSON response (HTTP ${response.status}, ${response.headers.get('content-type') || 'unknown content-type'}) from ${config.baseUrl}. Check the KitovuPay baseUrl and that this server's IP is allowed.`,
+        `KitovuPay returned a non-JSON response (HTTP ${response.status}, ${response.headers.get('content-type') || 'unknown content-type'}${servedBy ? `, ${servedBy}` : ''}) for ${method} ${path} from ${config.baseUrl}: "${excerpt}". Check the KitovuPay baseUrl and that this server's IP is allowed.`,
         status,
       );
     }
