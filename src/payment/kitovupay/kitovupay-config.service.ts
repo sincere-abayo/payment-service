@@ -59,6 +59,11 @@ export class KitovuPayConfigService {
     if (data.callbackUrl && !isHttpsUrl(data.callbackUrl)) {
       throw new BadRequestException('KitovuPay callbackUrl must use HTTPS.');
     }
+    for (const field of ['collectionWalletId', 'disbursementWalletId'] as const) {
+      if (data[field] && !/^[A-Za-z0-9_-]+$/.test(data[field])) {
+        throw new BadRequestException(`KitovuPay ${field} may only contain letters, digits, "-" and "_".`);
+      }
+    }
     if (
       data.collectionWalletId &&
       data.collectionWalletId === data.disbursementWalletId

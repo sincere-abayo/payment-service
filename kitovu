@@ -1,0 +1,7 @@
+curl -X POST https://payments.transpip.com/ -H "Authorization: Bearer $TOKEN" -H "x-api-key: 1223qwe123" \
+  -H "x-command: ADM_SETKTV_1A2B" -H "Content-Type: application/json" \
+  -d '{"collectionWalletId":"6b1694c3acd3fb10918a59f3>","disbursementWalletId":"6b1694cfacd3fb10918a5a6a"}'
+
+  curl -X POST https://payments.transpip.com/ -H "Authorization: Bearer $TOKEN" -H "x-api-key: $XKEY" \
+  -H "x-command: ADM_WLTXFR_7K2M" -H "Content-Type: application/json" \
+  -d '{"amount":1000}'
