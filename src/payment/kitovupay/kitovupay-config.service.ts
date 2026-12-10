@@ -8,6 +8,7 @@ export type KitovuPaySettings = {
   callbackUrl: string;
   collectionWalletId: string;
   disbursementWalletId: string;
+  merchantId: string;
 };
 
 @Injectable()
@@ -23,6 +24,7 @@ export class KitovuPayConfigService {
       callbackUrl: row?.callbackUrl ?? '',
       collectionWalletId: row?.collectionWalletId ?? '',
       disbursementWalletId: row?.disbursementWalletId ?? '',
+      merchantId: row?.merchantId ?? '',
     };
   }
 
@@ -45,6 +47,7 @@ export class KitovuPayConfigService {
       callbackUrl: (payload.callbackUrl ?? current.callbackUrl).trim(),
       collectionWalletId: (payload.collectionWalletId ?? current.collectionWalletId).trim(),
       disbursementWalletId: (payload.disbursementWalletId ?? current.disbursementWalletId).trim(),
+      merchantId: (payload.merchantId ?? current.merchantId).trim(),
     };
     const isHttpsUrl = (value: string) => {
       try {
@@ -64,6 +67,9 @@ export class KitovuPayConfigService {
         throw new BadRequestException(`KitovuPay ${field} may only contain letters, digits, "-" and "_".`);
       }
     }
+    if (data.merchantId && !/^[A-Za-z0-9]+$/.test(data.merchantId)) {
+      throw new BadRequestException('KitovuPay merchantId may only contain letters and digits.');
+    }
     if (
       data.collectionWalletId &&
       data.collectionWalletId === data.disbursementWalletId
@@ -82,6 +88,7 @@ export class KitovuPayConfigService {
       callbackUrl: row.callbackUrl,
       collectionWalletId: row.collectionWalletId,
       disbursementWalletId: row.disbursementWalletId,
+      merchantId: row.merchantId,
     };
   }
 }

@@ -147,6 +147,8 @@ model KitovuPayConfig {
   /// Merchant wallet app IDs used by ADM_WLTXFR_7K2M (collection -> disbursement).
   collectionWalletId   String @default("")
   disbursementWalletId String @default("")
+  /// KitovuPay merchant ID (24 chars), required by the wallet balance report.
+  merchantId           String @default("")
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 

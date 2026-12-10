@@ -728,6 +728,7 @@ No JWT needed for tenant flows — tenant apiKey identifies tenant while common 
 | `ADM_GETKTV_3C4D`  | ADMIN | ✓   | ✓ (common header) | Get KitovuPay settings            |
 | `ADM_SETKTV_1A2B`  | ADMIN | ✓   | ✓ (common header) | Set KitovuPay settings            |
 | `ADM_WLTXFR_7K2M`  | ADMIN | ✓   | ✓ (common header) | KitovuPay wallet transfer: collection → disbursement |
+| `ADM_WLTBAL_4P8Q`  | ADMIN | ✓   | ✓ (common header) | KitovuPay collection + disbursement wallet balances |
 
 #### `ADM_SETRTE_5I7K` — provider routing
 
@@ -766,13 +767,16 @@ URL. Only the fields sent are changed. `baseUrl` and `callbackUrl` must be HTTPS
   "apiSecret": "<KITOVUPAY_API_SECRET>",
   "callbackUrl": "https://payments.transpip.com/webhooks/providers/kitovupay/disbursement",
   "collectionWalletId": "<COLLECTION wallet app ID>",
-  "disbursementWalletId": "<DISBURSEMENT wallet app ID>"
+  "disbursementWalletId": "<DISBURSEMENT wallet app ID>",
+  "merchantId": "<24-char KitovuPay merchant ID>"
 }
 ```
 
 `collectionWalletId` / `disbursementWalletId` are the wallet app IDs from the KitovuPay
 merchant profile (service_category `COLLECTION` and `DISBURSEMENT`). They are only
-needed for `ADM_WLTXFR_7K2M` and must be different.
+needed for `ADM_WLTXFR_7K2M` and `ADM_WLTBAL_4P8Q` and must be different.
+`merchantId` is the 24-character merchant ID from the KitovuPay merchant portal; it is
+only needed for `ADM_WLTBAL_4P8Q`.
 
 Set `callbackUrl` to the **disbursement** callback. Collections derive their callback
 by replacing the trailing `/disbursement` with `/collection`
@@ -868,6 +872,45 @@ and cannot be passed in the request.
   KitovuPay whitelisted it on 2026-12-10. If the 403 page ever returns (new server IP,
   new key), ask KitovuPay to whitelist the endpoint again — changing the request body
   does not help.
+
+#### `ADM_WLTBAL_4P8Q` — KitovuPay wallet balances
+
+Read-only snapshot of both KitovuPay wallets. Use it before a transfer, or before a
+large payout run, to check the disbursement wallet can cover it.
+
+```json
+// Request (body optional)
+{ "toDate": "2026-12-10" }   // YYYY-MM-DD; default = today in Africa/Kigali
+
+// Response
+{
+  "toDate": "2026-12-10",
+  "currency": "RWF",
+  "collection": {
+    "walletId": "<collectionWalletId>",
+    "available": 155, "current": 155, "pending": 0,
+    "pendingSettlement": 0, "rejected": 0, "error": null
+  },
+  "disbursement": {
+    "walletId": "<disbursementWalletId>",
+    "available": 1324, "current": 1324, "pending": 0,
+    "pendingSettlement": 0, "rejected": 0, "error": null
+  }
+}
+```
+
+- `available` is what can be spent (paid out, or transferred with `ADM_WLTXFR_7K2M`).
+  `current` also includes amounts not yet cleared; `pending` is reserved/clearing.
+- Calls `POST /merchant-transaction-report/ind-merchant-balance-toDatesMerchant` once
+  per wallet (`wallet_type` `COLLECTION` / `DISBURSEMENT`, the stored wallet IDs and
+  `merchantId`). Wallet IDs cannot be passed in the request.
+- The two wallets are queried independently: if one call fails, that wallet comes back
+  with its figures `null` and `error` set, and the other wallet is still returned.
+- Needs `merchantId`, `collectionWalletId` and `disbursementWalletId` set via
+  `ADM_SETKTV_1A2B`; otherwise it returns a 400 naming the missing setting.
+- Each check is written to `admin_actions` as `CHECKED_KITOVUPAY_WALLET_BALANCES`.
+- If KitovuPay's firewall returns the 403 "Perimeter Security" page for this endpoint,
+  ask KitovuPay to whitelist it, as was done for the wallet transfer.
 
 #### `ADM_SETXTR_1P3R` — Xentry (XentriPay) settings
 
@@ -1440,7 +1483,8 @@ await this.prisma.adminAction.create({
 | `totalCharges/chargeReceiver are no longer supported…` | Tenant still sends charge fields | Move the fee into `recipients` |
 | `KitovuPay is selected but not configured…` | Routed to KitovuPay without credentials | Run `ADM_SETKTV_1A2B` |
 | `KitovuPay returned a non-JSON response (HTTP 403…)` (job `failReason`) | Wrong `baseUrl` or server IP not allowlisted | Fix `ADM_SETKTV_1A2B` / ask KitovuPay to allowlist |
-| `KitovuPay collectionWalletId and disbursementWalletId are not configured…` | `ADM_WLTXFR_7K2M` before wallet IDs set | Set them via `ADM_SETKTV_1A2B` |
+| `KitovuPay collectionWalletId and disbursementWalletId are not configured…` | `ADM_WLTXFR_7K2M` / `ADM_WLTBAL_4P8Q` before wallet IDs set | Set them via `ADM_SETKTV_1A2B` |
+| `KitovuPay merchantId is not configured…` | `ADM_WLTBAL_4P8Q` before `merchantId` set | Set it via `ADM_SETKTV_1A2B` |
 | `KitovuPay wallet transfer outcome is unknown…` | 5xx/timeout on wallet transfer | Check portal balances before retrying |
 | `KitovuPay wallet transfer rejected: KitovuPay HTTP 400: Insufficient Funds in From Wallet` | Collection wallet's available balance < amount | Collect first / transfer a smaller amount |
 | `…HTTP 403, text/html … Error from cloudfront … Request Blocked … Perimeter Security` | KitovuPay WAF blocking the endpoint for this key/IP | Ask KitovuPay to whitelist it (body changes don't help) |
@@ -1654,6 +1698,7 @@ MTN MoMo Disbursement Platform
   │   ├── ADM_GETKTV_3C4D
   │   ├── ADM_SETKTV_1A2B
   │   ├── ADM_WLTXFR_7K2M
+  │   ├── ADM_WLTBAL_4P8Q
   │   ├── ADM_GETXTR_7M9O
   │   ├── ADM_SETXTR_1P3R
   │   ├── ADM_GETMTN_5T7V

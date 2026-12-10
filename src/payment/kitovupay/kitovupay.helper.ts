@@ -85,6 +85,20 @@ export class KitovuPayHelper {
     ) as Promise<Record<string, unknown>>;
   }
 
+  /** Point-in-time balance report for one merchant wallet app. */
+  async walletBalance(body: {
+    to_date: string;
+    merchant_id: string;
+    wallet_type: 'COLLECTION' | 'DISBURSEMENT';
+    wallet_id: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request(
+      'POST',
+      '/merchant-transaction-report/ind-merchant-balance-toDatesMerchant',
+      body,
+    ) as Promise<Record<string, unknown>>;
+  }
+
   async checkStatus(externalId: string): Promise<KitovuPayStatus> {
     return this.request(
       'GET',

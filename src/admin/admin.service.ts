@@ -949,6 +949,7 @@ export class AdminService {
       callbackUrl?: unknown;
       collectionWalletId?: unknown;
       disbursementWalletId?: unknown;
+      merchantId?: unknown;
     },
   ): Promise<KitovuPaySettings> {
     const optionalString = (value: unknown, field: string): string | undefined => {
@@ -963,13 +964,14 @@ export class AdminService {
       callbackUrl: optionalString(payload.callbackUrl, 'callbackUrl'),
       collectionWalletId: optionalString(payload.collectionWalletId, 'collectionWalletId'),
       disbursementWalletId: optionalString(payload.disbursementWalletId, 'disbursementWalletId'),
+      merchantId: optionalString(payload.merchantId, 'merchantId'),
     });
     const mask = (value: string) => value ? `***${value.slice(-4)}` : '(unset)';
     await this.logAction(adminId, {
       action: 'SET_KITOVUPAY_CONFIG',
       targetType: 'KitovuPayConfig',
       targetId: 'main',
-      note: `baseUrl=${result.baseUrl}, callbackUrl=${result.callbackUrl || '(unset)'}, apiKey=${mask(result.apiKey)}, apiSecret=${mask(result.apiSecret)}, collectionWalletId=${result.collectionWalletId || '(unset)'}, disbursementWalletId=${result.disbursementWalletId || '(unset)'}`,
+      note: `baseUrl=${result.baseUrl}, callbackUrl=${result.callbackUrl || '(unset)'}, apiKey=${mask(result.apiKey)}, apiSecret=${mask(result.apiSecret)}, collectionWalletId=${result.collectionWalletId || '(unset)'}, disbursementWalletId=${result.disbursementWalletId || '(unset)'}, merchantId=${result.merchantId || '(unset)'}`,
     });
     return { ...result, apiKey: this.maskSecret(result.apiKey), apiSecret: this.maskSecret(result.apiSecret) };
   }
@@ -1061,10 +1063,6 @@ export class AdminService {
         return null;
       };
       const transactionId = pickId(response) ?? pickId(response.data);
-      const toAmount = (value: unknown): number | null => {
-        const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
-        return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : null;
-      };
       const status = (response.status ?? response.data?.status ?? (response.success ? 'completed' : 'failed')).toLowerCase();
       if (response.success === false || status === 'failed') {
         const reason = response.message || response.details || response.error || 'transfer failed';
@@ -1095,18 +1093,103 @@ export class AdminService {
         message: response.message ?? 'Wallet transfer completed successfully',
         balances: {
           collection: {
-            before: toAmount(response.from_wallet_balance_before),
-            after: toAmount(response.from_wallet_balance_after),
+            before: this.toAmount(response.from_wallet_balance_before),
+            after: this.toAmount(response.from_wallet_balance_after),
           },
           disbursement: {
-            before: toAmount(response.to_wallet_balance_before),
-            after: toAmount(response.to_wallet_balance_after),
+            before: this.toAmount(response.to_wallet_balance_before),
+            after: this.toAmount(response.to_wallet_balance_after),
           },
         },
       };
     } finally {
       this.walletTransferInFlight = false;
     }
+  }
+
+  /**
+   * Point-in-time balances of the KitovuPay COLLECTION and DISBURSEMENT wallets.
+   * Read-only. Each wallet is queried separately, so one failing does not hide
+   * the other; a failed wallet comes back with `error` set and null figures.
+   */
+  async getKitovuWalletBalances(adminId: string, payload: { toDate?: unknown }) {
+    let toDate: string;
+    if (payload.toDate === undefined || payload.toDate === '') {
+      // KitovuPay reports by calendar date; the business runs on Kigali time.
+      toDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Kigali' }).format(new Date());
+    } else if (
+      typeof payload.toDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(payload.toDate) &&
+      !Number.isNaN(Date.parse(`${payload.toDate}T00:00:00Z`))
+    ) {
+      toDate = payload.toDate;
+    } else {
+      throw new BadRequestException('toDate must be a date in YYYY-MM-DD format.');
+    }
+
+    const config = await this.kitovuPayConfigService.get();
+    if (!config.merchantId) {
+      throw new BadRequestException('KitovuPay merchantId is not configured. Set it via ADM_SETKTV_1A2B.');
+    }
+    if (!config.collectionWalletId || !config.disbursementWalletId) {
+      throw new BadRequestException(
+        'KitovuPay collectionWalletId and disbursementWalletId are not configured. Set them via ADM_SETKTV_1A2B.',
+      );
+    }
+
+    const query = async (walletType: 'COLLECTION' | 'DISBURSEMENT', walletId: string) => {
+      const empty = {
+        walletId,
+        available: null as number | null,
+        current: null as number | null,
+        pending: null as number | null,
+        pendingSettlement: null as number | null,
+        rejected: null as number | null,
+      };
+      try {
+        const response = (await this.kitovuPayHelper.walletBalance({
+          to_date: toDate,
+          merchant_id: config.merchantId,
+          wallet_type: walletType,
+          wallet_id: walletId,
+        })) as { success?: boolean; message?: string; details?: string; error?: string; data?: Record<string, unknown> };
+        if (response.success === false || !response.data || typeof response.data !== 'object') {
+          return { ...empty, error: response.message || response.details || response.error || 'No balance data returned' };
+        }
+        const data = response.data;
+        return {
+          walletId,
+          available: this.toAmount(data.available_balance ?? data.total_available_balance),
+          current: this.toAmount(data.current_balance),
+          pending: this.toAmount(data.pending_balance),
+          pendingSettlement: this.toAmount(data.pending_settlement_balance),
+          rejected: this.toAmount(data.rejected_balance),
+          error: null as string | null,
+        };
+      } catch (error) {
+        return { ...empty, error: error instanceof Error ? error.message : String(error) };
+      }
+    };
+
+    const [collection, disbursement] = await Promise.all([
+      query('COLLECTION', config.collectionWalletId),
+      query('DISBURSEMENT', config.disbursementWalletId),
+    ]);
+
+    await this.logAction(adminId, {
+      action: 'CHECKED_KITOVUPAY_WALLET_BALANCES',
+      targetType: 'KitovuPayWallet',
+      targetId: 'main',
+      note: `toDate=${toDate}, collection.available=${collection.available ?? collection.error}, disbursement.available=${disbursement.available ?? disbursement.error}`.slice(0, 1000),
+    });
+
+    return { toDate, currency: 'RWF', collection, disbursement };
+  }
+
+  /** Parses a KitovuPay amount (number or numeric string); null when absent. */
+  private toAmount(value: unknown): number | null {
+    const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+    return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : null;
   }
 
   /** Secrets are never returned in full: `***` + last 4 characters. */

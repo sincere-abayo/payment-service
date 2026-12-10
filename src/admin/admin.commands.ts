@@ -254,7 +254,7 @@ export class AdminCommands implements OnModuleInit {
 
     this.registry.register({
       code: 'ADM_SETKTV_1A2B',
-      description: 'Set KitovuPay base URL, API key, API secret, and callback URL.',
+      description: 'Set KitovuPay base URL, API key, API secret, callback URL, merchant ID, and wallet IDs.',
       roles: [Role.ADMIN],
       requiresJwt: true,
       requiresApiKey: false,
@@ -269,6 +269,15 @@ export class AdminCommands implements OnModuleInit {
       requiresApiKey: false,
       handler: async (payload, context) =>
         this.adminService.transferKitovuCollectionToDisbursement(context.adminId!, payload),
+    });
+
+    this.registry.register({
+      code: 'ADM_WLTBAL_4P8Q',
+      description: 'Get KitovuPay collection and disbursement wallet balances (optional toDate, YYYY-MM-DD).',
+      roles: [Role.ADMIN],
+      requiresJwt: true,
+      requiresApiKey: false,
+      handler: async (payload, context) => this.adminService.getKitovuWalletBalances(context.adminId!, payload),
     });
   }
 }

@@ -172,10 +172,14 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
     callbackUrl: 'https://api.example.com/webhooks/providers/kitovupay/disbursement',
     collectionWalletId: 'your-collection-wallet-id',
     disbursementWalletId: 'your-disbursement-wallet-id',
+    merchantId: 'your-24-char-merchant-id',
   },
   ADM_WLTXFR_7K2M: {
     amount: 50000,
     narration: 'Transfer from collection to disbursement wallet',
+  },
+  ADM_WLTBAL_4P8Q: {
+    toDate: '2026-12-10',
   },
 };
 
@@ -561,6 +565,7 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     callbackUrl: 'https://api.example.com/webhooks/providers/kitovupay/disbursement',
     collectionWalletId: 'your-collection-wallet-id',
     disbursementWalletId: 'your-disbursement-wallet-id',
+    merchantId: 'your-24-char-merchant-id',
   },
   ADM_SETKTV_1A2B: {
     message: 'KitovuPay settings updated',
@@ -577,6 +582,28 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     balances: {
       collection: { before: 655, after: 155 },
       disbursement: { before: 824, after: 1324 },
+    },
+  },
+  ADM_WLTBAL_4P8Q: {
+    toDate: '2026-12-10',
+    currency: 'RWF',
+    collection: {
+      walletId: 'your-collection-wallet-id',
+      available: 155,
+      current: 155,
+      pending: 0,
+      pendingSettlement: 0,
+      rejected: 0,
+      error: null,
+    },
+    disbursement: {
+      walletId: 'your-disbursement-wallet-id',
+      available: 1324,
+      current: 1324,
+      pending: 0,
+      pendingSettlement: 0,
+      rejected: 0,
+      error: null,
     },
   },
 };
