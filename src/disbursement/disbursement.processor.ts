@@ -241,7 +241,9 @@ export class DisbursementProcessor extends WorkerHost {
             where: { id: job.id, status: JobStatus.PROCESSING },
             data: {
               status: mapped,
-              mtnRef: status.reference_id || job.mtnRef,
+              // Keep KitovuPay's transactionId stored at initiation; the status API only
+              // echoes back our own externalId, which is already in kitovuExternalId.
+              mtnRef: job.mtnRef || status.reference_id,
               failReason: mapped === JobStatus.FAILED ? `KitovuPay: ${status.reason || status.status}` : null,
             },
           });

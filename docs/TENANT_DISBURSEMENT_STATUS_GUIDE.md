@@ -203,7 +203,7 @@ present.
   "data": {
     "batchId": "303789da-7c93-4ba9-9b60-99c9e3faec54",
     "status": "PARTIALLY_FAILED",
-    "provider": "XENTRY",
+    "provider": "xentry",
     "totalAmount": 1000,
     "totalCharges": 300,
     "jobs": [

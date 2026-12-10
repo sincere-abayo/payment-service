@@ -47,7 +47,7 @@ export class TenantService {
       items: items.map((batch) => ({
         batchId: batch.id,
         status: batch.status,
-        provider: batch.provider,
+        provider: batch.provider.toLowerCase(),
         totalAmount: batch.totalAmount,
         totalCharges: batch.totalCharges,
         senderPhone: batch.senderPhone,
@@ -86,7 +86,7 @@ export class TenantService {
     return {
       batchId: batch.id,
       status: batch.status,
-      provider: batch.provider,
+      provider: batch.provider.toLowerCase(),
       totalAmount: batch.totalAmount,
       totalCharges: batch.totalCharges,
       senderPhone: batch.senderPhone,

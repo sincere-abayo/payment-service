@@ -184,7 +184,7 @@ batch instead of creating a new one:
 {
   "batchId": "303789da-7c93-4ba9-9b60-99c9e3faec54",
   "status": "PROCESSING",
-  "provider": "XENTRY",
+  "provider": "xentry",
   "totalAmount": 1500,
   "totalCharges": 300,
   "senderPhone": "0786729283",
@@ -255,7 +255,7 @@ whichever fits your naming; both are tenant-scoped.
     {
       "batchId": "c4d4ac5e-1462-44b9-b0f9-5a5eef815f02",
       "status": "PROCESSING",
-      "provider": "XENTRY",
+      "provider": "xentry",
       "totalAmount": 1500,
       "totalCharges": 300,
       "senderPhone": "0786729283",

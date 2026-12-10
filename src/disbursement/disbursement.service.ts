@@ -120,7 +120,7 @@ export class DisbursementService {
       return {
         batchId: existing.id,
         status: existing.status,
-        provider: existing.provider,
+        provider: existing.provider.toLowerCase(),
         jobCount: existing.jobs.length,
         message: `Idempotent replay: returning existing batch ${existing.id}.`,
       };
@@ -289,7 +289,7 @@ export class DisbursementService {
     return {
       batchId: batch.id,
       status: batch.status,
-      provider: batch.provider,
+      provider: batch.provider.toLowerCase(),
       isWithdraw: batch.isWithdraw,
       totalAmount: batch.totalAmount,
       totalCharges: batch.totalCharges,
@@ -389,7 +389,7 @@ export class DisbursementService {
       return {
         batchId: existing.id,
         status: existing.status,
-        provider: existing.provider,
+        provider: existing.provider.toLowerCase(),
         jobId: existing.jobs[0]?.id,
         requestedAmount: existing.totalAmount,
         providerFee: existing.providerFee,
