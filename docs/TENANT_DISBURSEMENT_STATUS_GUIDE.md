@@ -3,7 +3,8 @@
 How your backend tracks disbursement and withdrawal payouts to a final result,
 and how to handle failures — for both providers (KitovuPay and XentriPay).
 
-> Request formats are in [../TENANT_DISBURSEMENT_GUIDE.md](../TENANT_DISBURSEMENT_GUIDE.md).
+> Request formats are in [TENANT_DISBURSEMENT_GUIDE.md](TENANT_DISBURSEMENT_GUIDE.md).
+> Wallet funding and `Insufficient Funds`: [TENANT_WALLET_FUNDING_GUIDE.md](TENANT_WALLET_FUNDING_GUIDE.md).
 > Recent changes: [TENANT_API_CHANGES_2026-12.md](TENANT_API_CHANGES_2026-12.md).
 
 ## 1. Status commands
@@ -78,6 +79,7 @@ Use `registeredName` / `validatedRecipientName` rather than parsing names out of
 |---|---|---|---|
 | `Recipient name mismatch:` | KitovuPay | Your `name` doesn't match the wallet holder; **nothing was sent** | Confirm the number with your user; resubmit with the right number/name |
 | `KitovuPay:` | KitovuPay | Provider reported a failure (reason included) | Review; resubmit only if the cause is fixed |
+| `KitovuPay disbursement rejected: … Insufficient Funds` | KitovuPay | Disbursement wallet too low; **nothing was sent** | Contact operations for a top-up; resubmit with a new `idempotencyKey` |
 | `KitovuPay disbursement rejected:` | KitovuPay | Provider refused the request | Review the message; contact operations if unclear |
 | `KitovuPay returned a non-JSON response` | KitovuPay | Service-side configuration/network block; nothing was sent | Contact operations; do not resubmit until resolved |
 | `XentriPay: payout rejected (Correct Registered name is : …)` | XentriPay | Name still wrong after the service's automatic retries | Update the beneficiary name from `registeredName` |

@@ -4,9 +4,9 @@ How your backend pays out to Rwanda mobile money wallets (MTN MoMo, Airtel Money
 through the Payment Service, checks wallet holder names, and tracks every payout to
 completion.
 
-> What changed recently? See [docs/TENANT_API_CHANGES_2026-12.md](docs/TENANT_API_CHANGES_2026-12.md).
-> Collections are covered in [docs/TENANT_COLLECTION_GUIDE.md](docs/TENANT_COLLECTION_GUIDE.md);
-> status handling in depth in [docs/TENANT_DISBURSEMENT_STATUS_GUIDE.md](docs/TENANT_DISBURSEMENT_STATUS_GUIDE.md).
+> What changed recently? See [TENANT_API_CHANGES_2026-12.md](TENANT_API_CHANGES_2026-12.md).
+> Status handling in depth: [TENANT_DISBURSEMENT_STATUS_GUIDE.md](TENANT_DISBURSEMENT_STATUS_GUIDE.md).
+> Where payout money comes from: [TENANT_WALLET_FUNDING_GUIDE.md](TENANT_WALLET_FUNDING_GUIDE.md).
 
 ---
 
@@ -27,6 +27,10 @@ Your backend ──POST / (x-command)──▶ Payment Service ──▶ Provide
 - Every payout is a **recipient** funded from the provider's merchant wallet. There
   is no sender phone and no separate charge/fee job: to pay a fee to someone, add
   them as another recipient.
+- With KitovuPay, payouts come from the platform's **disbursement wallet**, which the
+  operator tops up from collected funds. If it is short, payouts fail with
+  `Insufficient Funds` — see the
+  [wallet funding guide](TENANT_WALLET_FUNDING_GUIDE.md).
 - The provider (`kitovupay` or `xentry`) is chosen by the operator's routing
   configuration and pinned to the batch when it is created; it is returned as
   `provider` in lowercase.
@@ -422,6 +426,7 @@ terminal. Disbursements send `batch.completed`; withdrawals send `withdrawal.com
 Recipient name mismatch: "…" does not match the wallet's registered holder "…". Payout not sent; …
 KitovuPay: <provider reason>
 KitovuPay disbursement rejected: <provider message>
+KitovuPay disbursement rejected: KitovuPay HTTP 400: Insufficient Funds …   ← wallet needs a top-up
 KitovuPay returned a non-JSON response (HTTP 403, …). Check the KitovuPay baseUrl …   ← operations issue
 XentriPay: payout rejected (Correct Registered name is : …)
 XentriPay: payout failed (Insufficient wallet balance.)

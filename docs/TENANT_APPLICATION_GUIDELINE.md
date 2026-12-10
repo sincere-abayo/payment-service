@@ -6,9 +6,9 @@ details live in the command guides:
 | Topic | Guide |
 |---|---|
 | Disbursements, withdrawals, wallet verification | [TENANT_DISBURSEMENT_GUIDE.md](TENANT_DISBURSEMENT_GUIDE.md) |
-| Payout status and failure handling | [docs/TENANT_DISBURSEMENT_STATUS_GUIDE.md](docs/TENANT_DISBURSEMENT_STATUS_GUIDE.md) |
-| Collections | [docs/TENANT_COLLECTION_GUIDE.md](docs/TENANT_COLLECTION_GUIDE.md) |
-| Recent changes | [docs/TENANT_API_CHANGES_2026-12.md](docs/TENANT_API_CHANGES_2026-12.md) |
+| Payout status and failure handling | [TENANT_DISBURSEMENT_STATUS_GUIDE.md](TENANT_DISBURSEMENT_STATUS_GUIDE.md) |
+| How payouts are funded (wallets, insufficient funds) | [TENANT_WALLET_FUNDING_GUIDE.md](TENANT_WALLET_FUNDING_GUIDE.md) |
+| Recent changes | [TENANT_API_CHANGES_2026-12.md](TENANT_API_CHANGES_2026-12.md) |
 
 ## 1) Call the service from your backend only
 
@@ -59,6 +59,10 @@ Rules that apply across commands:
 
 - Every payout is a **recipient** funded from the provider wallet. There is no sender
   phone and no charge receiver; to pay a fee, add the fee receiver as a recipient.
+- Collected money does **not** fund payouts automatically: the operator moves it from
+  the collection wallet to the disbursement wallet. Payouts fail with
+  `Insufficient Funds` when that wallet is short (see the
+  [wallet funding guide](TENANT_WALLET_FUNDING_GUIDE.md)).
 - `totalAmount` must equal the sum of recipient amounts.
 - Phone numbers may be sent as `07…`, `2507…` or `+2507…`.
 - `provider` in responses is lowercase (`kitovupay`, `xentry`, `mtn`); compare it
@@ -125,7 +129,9 @@ Only a job or collection status of `SUCCESS` means money moved.
 | 502 / 5xx / network | Transient failure | Yes, with backoff and the **same** `idempotencyKey` |
 
 Per-payout failures are reported inside the status response (`failReason`), not as
-HTTP errors.
+HTTP errors. A `failReason` containing `Insufficient Funds` means the disbursement
+wallet needs a top-up: contact operations and resubmit with a **new**
+`idempotencyKey` once confirmed — never retry it automatically.
 
 ## 8) Security and compliance checklist
 
@@ -144,8 +150,9 @@ HTTP errors.
 4. Recipient names come from your user's confirmation (ideally after `WLT_VERIFY_3K4M`).
 5. Polling, partial-failure handling and daily reconciliation are implemented.
 6. Request/response logging is sanitized.
-7. Alerting exists for failed batches and webhook delivery issues.
-8. A runbook exists for key rotation and incidents.
+7. Alerting exists for failed batches, `Insufficient Funds` failures and webhook delivery issues.
+8. Large payout runs are announced to operations in advance so the wallet is funded.
+9. A runbook exists for key rotation and incidents.
 
 ## 10) Ownership model
 

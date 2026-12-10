@@ -19,6 +19,7 @@ release.
 | 7 | New job fields `sentName`, `registeredName`, `nameMatch` | No (additive) |
 | 8 | Recipient `name` optional on KitovuPay | No |
 | 9 | Clearer, faster failures for provider configuration problems | No |
+| 10 | Payout funding explained: collection and disbursement wallets, `Insufficient Funds` | Recommended review |
 
 ---
 
@@ -170,6 +171,18 @@ do not resubmit until we confirm the fix.
 
 ---
 
+## 10. How payouts are funded
+
+KitovuPay payouts and withdrawals are paid from the platform's **disbursement
+wallet**. Collected money lands in a separate **collection wallet** and is moved
+across by the operator; tenants cannot trigger this or read balances. When the
+disbursement wallet is short, the payout fails with a `failReason` containing
+`Insufficient Funds` and nothing is sent. Contact operations, then resubmit the
+failed recipients with a new `idempotencyKey`. Details:
+[TENANT_WALLET_FUNDING_GUIDE.md](TENANT_WALLET_FUNDING_GUIDE.md).
+
+---
+
 ## Checklist for your next release
 
 - [ ] Compare `provider` case-insensitively.
@@ -180,9 +193,11 @@ do not resubmit until we confirm the fix.
 - [ ] Handle `Recipient name mismatch` failures (show the registered name, confirm the number).
 - [ ] Optionally call `WLT_VERIFY_3K4M` before payouts and collections.
 - [ ] Optionally use `sentName` / `registeredName` / `nameMatch` in your UI and reconciliation.
+- [ ] Alert on `Insufficient Funds` payout failures and tell operations before large payout runs.
 
 **Updated guides:**
-[Disbursement & withdrawal](../TENANT_DISBURSEMENT_GUIDE.md) ·
+[Disbursement & withdrawal](TENANT_DISBURSEMENT_GUIDE.md) ·
 [Payout status](TENANT_DISBURSEMENT_STATUS_GUIDE.md) ·
-[Collections](TENANT_COLLECTION_GUIDE.md) ·
-[Application guideline](../TENANT_APPLICATION_GUIDELINE.md)
+[Wallet funding](TENANT_WALLET_FUNDING_GUIDE.md) ·
+[Application guideline](TENANT_APPLICATION_GUIDELINE.md)
+      
