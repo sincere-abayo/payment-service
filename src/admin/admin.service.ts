@@ -1045,7 +1045,18 @@ export class AdminService {
         );
       }
 
-      const transactionId = response.transactionId ?? response.data?.transactionId ?? null;
+      // The documented `transactionId` is not always present; accept the other
+      // reference fields KitovuPay uses elsewhere.
+      const pickId = (source: unknown): string | null => {
+        if (!source || typeof source !== 'object') return null;
+        const record = source as Record<string, unknown>;
+        for (const key of ['transactionId', 'transaction_id', 'reference_id', 'referenceId', 'reference', 'id', '_id']) {
+          const value = record[key];
+          if ((typeof value === 'string' && value.trim() !== '') || typeof value === 'number') return String(value);
+        }
+        return null;
+      };
+      const transactionId = pickId(response) ?? pickId(response.data);
       const status = (response.status ?? response.data?.status ?? (response.success ? 'completed' : 'failed')).toLowerCase();
       if (response.success === false || status === 'failed') {
         const reason = response.message || response.details || response.error || 'transfer failed';
@@ -1062,7 +1073,7 @@ export class AdminService {
         action: 'KITOVUPAY_WALLET_TRANSFER',
         targetType: 'KitovuPayWallet',
         targetId: config.collectionWalletId,
-        note: `amount=${amount}, route=${route}, transactionId=${transactionId ?? '(none)'}, status=${status}, narration=${narration}`.slice(0, 1000),
+        note: `amount=${amount}, route=${route}, transactionId=${transactionId ?? '(none)'}, status=${status}, narration=${narration}, response=${JSON.stringify(response)}`.slice(0, 2000),
       });
 
       return {

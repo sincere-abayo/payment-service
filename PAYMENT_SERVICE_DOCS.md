@@ -847,6 +847,15 @@ and cannot be passed in the request.
   the KitovuPay merchant portal **before** retrying.
 - Every attempt is written to `admin_actions` (`KITOVUPAY_WALLET_TRANSFER`,
   `…_FAILED`, `…_UNKNOWN`) with amount, route and transactionId.
+- **Balance:** only the collection wallet's *available* balance can be moved. KitovuPay
+  deducts its collection fee before crediting the wallet, so collecting 1 000 RWF
+  leaves less than 1 000 available — transfer a little less than you collected.
+  Too little gives `KitovuPay HTTP 400: Insufficient Funds in From Wallet`.
+- **Firewall:** KitovuPay's CloudFront WAF ("Perimeter Security … matched a malicious
+  signature", HTTP 403 HTML) initially blocked this endpoint for our merchant key.
+  KitovuPay whitelisted it on 2026-12-10. If the 403 page ever returns (new server IP,
+  new key), ask KitovuPay to whitelist the endpoint again — changing the request body
+  does not help.
 
 #### `ADM_SETXTR_1P3R` — Xentry (XentriPay) settings
 
@@ -1421,6 +1430,8 @@ await this.prisma.adminAction.create({
 | `KitovuPay returned a non-JSON response (HTTP 403…)` (job `failReason`) | Wrong `baseUrl` or server IP not allowlisted | Fix `ADM_SETKTV_1A2B` / ask KitovuPay to allowlist |
 | `KitovuPay collectionWalletId and disbursementWalletId are not configured…` | `ADM_WLTXFR_7K2M` before wallet IDs set | Set them via `ADM_SETKTV_1A2B` |
 | `KitovuPay wallet transfer outcome is unknown…` | 5xx/timeout on wallet transfer | Check portal balances before retrying |
+| `KitovuPay wallet transfer rejected: KitovuPay HTTP 400: Insufficient Funds in From Wallet` | Collection wallet's available balance < amount | Collect first / transfer a smaller amount |
+| `…HTTP 403, text/html … Error from cloudfront … Request Blocked … Perimeter Security` | KitovuPay WAF blocking the endpoint for this key/IP | Ask KitovuPay to whitelist it (body changes don't help) |
 | `Recipient name mismatch: …` (job `failReason`) | Tenant name ≠ wallet holder (KitovuPay) | Tenant confirms number/name and resubmits |
 
 ---
