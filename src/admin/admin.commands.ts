@@ -260,5 +260,15 @@ export class AdminCommands implements OnModuleInit {
       requiresApiKey: false,
       handler: async (payload, context) => this.adminService.setKitovuPayConfig(context.adminId!, payload),
     });
+
+    this.registry.register({
+      code: 'ADM_WLTXFR_7K2M',
+      description: 'Transfer KitovuPay balance from the collection wallet to the disbursement wallet.',
+      roles: [Role.ADMIN],
+      requiresJwt: true,
+      requiresApiKey: false,
+      handler: async (payload, context) =>
+        this.adminService.transferKitovuCollectionToDisbursement(context.adminId!, payload),
+    });
   }
 }

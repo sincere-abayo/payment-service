@@ -10,6 +10,7 @@ import { ProviderRoutingService, ProviderRoutingCode } from '../payment/provider
 import { MtnPayConfigService, MtnSettingsInput, MtnSettingsView } from '../payment/mtn/mtn-config.service';
 import { XentryPayConfigService, XentrySettingsView } from '../payment/xentry-pay/xentry-pay-config.service';
 import { KitovuPayConfigService, KitovuPaySettings } from '../payment/kitovupay/kitovupay-config.service';
+import { KitovuPayHelper, KitovuPayHttpError } from '../payment/kitovupay/kitovupay.helper';
 
 @Injectable()
 export class AdminService {
@@ -19,7 +20,13 @@ export class AdminService {
     private readonly xentryPayConfigService: XentryPayConfigService,
     private readonly mtnPayConfigService: MtnPayConfigService,
     private readonly kitovuPayConfigService: KitovuPayConfigService,
+    private readonly kitovuPayHelper: KitovuPayHelper,
   ) {}
+
+  /** Guards against a double-submitted transfer: KitovuPay's wallet transfer
+   * endpoint takes no idempotency key, so two concurrent calls would move the
+   * money twice. */
+  private walletTransferInFlight = false;
 
   async registerTenant(
     adminId: string,
@@ -930,7 +937,14 @@ export class AdminService {
 
   async setKitovuPayConfig(
     adminId: string,
-    payload: { baseUrl?: unknown; apiKey?: unknown; apiSecret?: unknown; callbackUrl?: unknown },
+    payload: {
+      baseUrl?: unknown;
+      apiKey?: unknown;
+      apiSecret?: unknown;
+      callbackUrl?: unknown;
+      collectionWalletId?: unknown;
+      disbursementWalletId?: unknown;
+    },
   ): Promise<KitovuPaySettings> {
     const optionalString = (value: unknown, field: string): string | undefined => {
       if (value === undefined) return undefined;
@@ -942,15 +956,123 @@ export class AdminService {
       apiKey: optionalString(payload.apiKey, 'apiKey'),
       apiSecret: optionalString(payload.apiSecret, 'apiSecret'),
       callbackUrl: optionalString(payload.callbackUrl, 'callbackUrl'),
+      collectionWalletId: optionalString(payload.collectionWalletId, 'collectionWalletId'),
+      disbursementWalletId: optionalString(payload.disbursementWalletId, 'disbursementWalletId'),
     });
     const mask = (value: string) => value ? `***${value.slice(-4)}` : '(unset)';
     await this.logAction(adminId, {
       action: 'SET_KITOVUPAY_CONFIG',
       targetType: 'KitovuPayConfig',
       targetId: 'main',
-      note: `baseUrl=${result.baseUrl}, callbackUrl=${result.callbackUrl || '(unset)'}, apiKey=${mask(result.apiKey)}, apiSecret=${mask(result.apiSecret)}`,
+      note: `baseUrl=${result.baseUrl}, callbackUrl=${result.callbackUrl || '(unset)'}, apiKey=${mask(result.apiKey)}, apiSecret=${mask(result.apiSecret)}, collectionWalletId=${result.collectionWalletId || '(unset)'}, disbursementWalletId=${result.disbursementWalletId || '(unset)'}`,
     });
     return result;
+  }
+
+  /**
+   * Moves available balance from the KitovuPay COLLECTION wallet to the
+   * DISBURSEMENT wallet (the only route this service supports). Wallet IDs
+   * come from the stored KitovuPay settings, never from the request.
+   */
+  async transferKitovuCollectionToDisbursement(
+    adminId: string,
+    payload: { amount?: unknown; narration?: unknown },
+  ) {
+    const amount = typeof payload.amount === 'string' && payload.amount.trim() !== ''
+      ? Number(payload.amount)
+      : payload.amount;
+    if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount <= 0) {
+      throw new BadRequestException('amount must be a positive whole number (RWF).');
+    }
+    if (payload.narration !== undefined && typeof payload.narration !== 'string') {
+      throw new BadRequestException('narration must be a string');
+    }
+    const narration =
+      (payload.narration as string | undefined)?.trim().slice(0, 255) ||
+      'Transfer from collection to disbursement wallet';
+
+    const config = await this.kitovuPayConfigService.get();
+    if (!config.collectionWalletId || !config.disbursementWalletId) {
+      throw new BadRequestException(
+        'KitovuPay collectionWalletId and disbursementWalletId are not configured. Set them via ADM_SETKTV_1A2B.',
+      );
+    }
+
+    if (this.walletTransferInFlight) {
+      throw new BadRequestException('Another wallet transfer is in progress. Wait for it to finish before retrying.');
+    }
+    this.walletTransferInFlight = true;
+
+    const route = `${config.collectionWalletId} -> ${config.disbursementWalletId}`;
+    try {
+      let response: {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        details?: string;
+        transactionId?: string;
+        status?: string;
+        data?: { transactionId?: string; status?: string };
+      };
+      try {
+        response = (await this.kitovuPayHelper.walletFundsTransfer({
+          from_wallet_id: config.collectionWalletId,
+          to_wallet_id: config.disbursementWalletId,
+          amount,
+          narration,
+        })) as typeof response;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // 4xx = KitovuPay refused the transfer, nothing moved. Anything else
+        // (5xx, timeout, network) leaves the outcome unknown.
+        const definite = error instanceof KitovuPayHttpError && error.statusCode >= 400 && error.statusCode < 500;
+        await this.logAction(adminId, {
+          action: definite ? 'KITOVUPAY_WALLET_TRANSFER_FAILED' : 'KITOVUPAY_WALLET_TRANSFER_UNKNOWN',
+          targetType: 'KitovuPayWallet',
+          targetId: config.collectionWalletId,
+          note: `amount=${amount}, route=${route}, error=${message}`.slice(0, 1000),
+        });
+        if (definite) {
+          throw new BadRequestException(`KitovuPay wallet transfer rejected: ${message}`);
+        }
+        throw new BadRequestException(
+          `KitovuPay wallet transfer outcome is unknown (${message}). Check the wallet balances in the KitovuPay merchant portal before retrying.`,
+        );
+      }
+
+      const transactionId = response.transactionId ?? response.data?.transactionId ?? null;
+      const status = (response.status ?? response.data?.status ?? (response.success ? 'completed' : 'failed')).toLowerCase();
+      if (response.success === false || status === 'failed') {
+        const reason = response.message || response.details || response.error || 'transfer failed';
+        await this.logAction(adminId, {
+          action: 'KITOVUPAY_WALLET_TRANSFER_FAILED',
+          targetType: 'KitovuPayWallet',
+          targetId: config.collectionWalletId,
+          note: `amount=${amount}, route=${route}, error=${reason}`.slice(0, 1000),
+        });
+        throw new BadRequestException(`KitovuPay wallet transfer failed: ${reason}`);
+      }
+
+      await this.logAction(adminId, {
+        action: 'KITOVUPAY_WALLET_TRANSFER',
+        targetType: 'KitovuPayWallet',
+        targetId: config.collectionWalletId,
+        note: `amount=${amount}, route=${route}, transactionId=${transactionId ?? '(none)'}, status=${status}, narration=${narration}`.slice(0, 1000),
+      });
+
+      return {
+        route: 'COLLECTION_TO_DISBURSEMENT',
+        fromWalletId: config.collectionWalletId,
+        toWalletId: config.disbursementWalletId,
+        amount,
+        narration,
+        transactionId,
+        status,
+        message: response.message ?? 'Wallet transfer completed successfully',
+      };
+    } finally {
+      this.walletTransferInFlight = false;
+    }
   }
 
   private createRawApiKey(): string {

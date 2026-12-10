@@ -727,6 +727,7 @@ No JWT needed for tenant flows — tenant apiKey identifies tenant while common 
 | `ADM_SETMTN_9X1Z`  | ADMIN | ✓   | ✓ (common header) | Set MTN MoMo direct API settings  |
 | `ADM_GETKTV_3C4D`  | ADMIN | ✓   | ✓ (common header) | Get KitovuPay settings            |
 | `ADM_SETKTV_1A2B`  | ADMIN | ✓   | ✓ (common header) | Set KitovuPay settings            |
+| `ADM_WLTXFR_7K2M`  | ADMIN | ✓   | ✓ (common header) | KitovuPay wallet transfer: collection → disbursement |
 
 #### `ADM_SETRTE_5I7K` — provider routing
 
@@ -763,9 +764,15 @@ URL. Only the fields sent are changed. `baseUrl` and `callbackUrl` must be HTTPS
   "baseUrl": "https://gateway.kitovupay.com",
   "apiKey": "<KITOVUPAY_API_KEY>",
   "apiSecret": "<KITOVUPAY_API_SECRET>",
-  "callbackUrl": "https://payments.transpip.com/webhooks/providers/kitovupay/disbursement"
+  "callbackUrl": "https://payments.transpip.com/webhooks/providers/kitovupay/disbursement",
+  "collectionWalletId": "<COLLECTION wallet app ID>",
+  "disbursementWalletId": "<DISBURSEMENT wallet app ID>"
 }
 ```
+
+`collectionWalletId` / `disbursementWalletId` are the wallet app IDs from the KitovuPay
+merchant profile (service_category `COLLECTION` and `DISBURSEMENT`). They are only
+needed for `ADM_WLTXFR_7K2M` and must be different.
 
 Set `callbackUrl` to the **disbursement** callback. Collections derive their callback
 by replacing the trailing `/disbursement` with `/collection`
@@ -801,6 +808,45 @@ How the integration talks to KitovuPay (`src/payment/kitovupay/`):
   `APPROVED/SUCCESSFUL/SUCCESS/COMPLETED` → `SUCCESS`, `REJECTED/FAILED/CANCELLED` → `FAILED`.
 - `mtnRef` keeps KitovuPay's `transactionId` from initiation; it falls back to the
   externalId only when no transactionId was returned.
+
+#### `ADM_WLTXFR_7K2M` — KitovuPay wallet transfer (collection → disbursement)
+
+Moves available balance from the KitovuPay **COLLECTION** wallet to the
+**DISBURSEMENT** wallet, e.g. to top up the payout float from collected funds. This is
+the only route supported; the wallet IDs always come from `ADM_SETKTV_1A2B` settings
+and cannot be passed in the request.
+
+```json
+// Request
+{
+  "amount": 50000,                                              // required, whole RWF > 0
+  "narration": "Transfer from collection to disbursement wallet" // optional (this is the default)
+}
+
+// Response
+{
+  "route": "COLLECTION_TO_DISBURSEMENT",
+  "fromWalletId": "<collectionWalletId>",
+  "toWalletId": "<disbursementWalletId>",
+  "amount": 50000,
+  "narration": "Transfer from collection to disbursement wallet",
+  "transactionId": "WTX123456789",
+  "status": "completed",
+  "message": "Wallet transfer completed successfully"
+}
+```
+
+- Calls `POST /wallet-funds-transfer-transaction/merchant/wallet-funds-transfer`
+  (signed like every other KitovuPay POST).
+- Synchronous and **never retried automatically** — KitovuPay takes no idempotency key.
+  Only one transfer runs at a time per instance; a concurrent call gets
+  `Another wallet transfer is in progress…`.
+- A 4xx / `success:false` (e.g. `INSUFFICIENT_WALLET_BALANCE`) returns
+  `KitovuPay wallet transfer rejected/failed: …` — nothing moved.
+- A 5xx, timeout or network error returns `…outcome is unknown…`: check balances in
+  the KitovuPay merchant portal **before** retrying.
+- Every attempt is written to `admin_actions` (`KITOVUPAY_WALLET_TRANSFER`,
+  `…_FAILED`, `…_UNKNOWN`) with amount, route and transactionId.
 
 #### `ADM_SETXTR_1P3R` — Xentry (XentriPay) settings
 
@@ -1366,6 +1412,8 @@ await this.prisma.adminAction.create({
 | `totalCharges/chargeReceiver are no longer supported…` | Tenant still sends charge fields | Move the fee into `recipients` |
 | `KitovuPay is selected but not configured…` | Routed to KitovuPay without credentials | Run `ADM_SETKTV_1A2B` |
 | `KitovuPay returned a non-JSON response (HTTP 403…)` (job `failReason`) | Wrong `baseUrl` or server IP not allowlisted | Fix `ADM_SETKTV_1A2B` / ask KitovuPay to allowlist |
+| `KitovuPay collectionWalletId and disbursementWalletId are not configured…` | `ADM_WLTXFR_7K2M` before wallet IDs set | Set them via `ADM_SETKTV_1A2B` |
+| `KitovuPay wallet transfer outcome is unknown…` | 5xx/timeout on wallet transfer | Check portal balances before retrying |
 | `Recipient name mismatch: …` (job `failReason`) | Tenant name ≠ wallet holder (KitovuPay) | Tenant confirms number/name and resubmits |
 
 ---
@@ -1575,6 +1623,7 @@ MTN MoMo Disbursement Platform
   ├── Providers - Credentials
   │   ├── ADM_GETKTV_3C4D
   │   ├── ADM_SETKTV_1A2B
+  │   ├── ADM_WLTXFR_7K2M
   │   ├── ADM_GETXTR_7M9O
   │   ├── ADM_SETXTR_1P3R
   │   ├── ADM_GETMTN_5T7V

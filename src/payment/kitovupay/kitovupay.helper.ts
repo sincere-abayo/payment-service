@@ -71,6 +71,20 @@ export class KitovuPayHelper {
     return name?.trim().replace(/\s+/g, ' ');
   }
 
+  /** Moves available balance between two of the merchant's own wallet apps. */
+  async walletFundsTransfer(body: {
+    from_wallet_id: string;
+    to_wallet_id: string;
+    amount: number;
+    narration: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request(
+      'POST',
+      '/wallet-funds-transfer-transaction/merchant/wallet-funds-transfer',
+      body,
+    ) as Promise<Record<string, unknown>>;
+  }
+
   async checkStatus(externalId: string): Promise<KitovuPayStatus> {
     return this.request(
       'GET',

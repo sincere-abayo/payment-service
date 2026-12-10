@@ -6,6 +6,8 @@ export type KitovuPaySettings = {
   apiKey: string;
   apiSecret: string;
   callbackUrl: string;
+  collectionWalletId: string;
+  disbursementWalletId: string;
 };
 
 @Injectable()
@@ -19,6 +21,8 @@ export class KitovuPayConfigService {
       apiKey: row?.apiKey ?? '',
       apiSecret: row?.apiSecret ?? '',
       callbackUrl: row?.callbackUrl ?? '',
+      collectionWalletId: row?.collectionWalletId ?? '',
+      disbursementWalletId: row?.disbursementWalletId ?? '',
     };
   }
 
@@ -39,6 +43,8 @@ export class KitovuPayConfigService {
       apiKey: (payload.apiKey ?? current.apiKey).trim(),
       apiSecret: (payload.apiSecret ?? current.apiSecret).trim(),
       callbackUrl: (payload.callbackUrl ?? current.callbackUrl).trim(),
+      collectionWalletId: (payload.collectionWalletId ?? current.collectionWalletId).trim(),
+      disbursementWalletId: (payload.disbursementWalletId ?? current.disbursementWalletId).trim(),
     };
     const isHttpsUrl = (value: string) => {
       try {
@@ -53,6 +59,12 @@ export class KitovuPayConfigService {
     if (data.callbackUrl && !isHttpsUrl(data.callbackUrl)) {
       throw new BadRequestException('KitovuPay callbackUrl must use HTTPS.');
     }
+    if (
+      data.collectionWalletId &&
+      data.collectionWalletId === data.disbursementWalletId
+    ) {
+      throw new BadRequestException('KitovuPay collectionWalletId and disbursementWalletId must be different wallets.');
+    }
     const row = await this.prisma.kitovuPayConfig.upsert({
       where: { id: 'main' },
       create: { id: 'main', ...data },
@@ -63,6 +75,8 @@ export class KitovuPayConfigService {
       apiKey: row.apiKey,
       apiSecret: row.apiSecret,
       callbackUrl: row.callbackUrl,
+      collectionWalletId: row.collectionWalletId,
+      disbursementWalletId: row.disbursementWalletId,
     };
   }
 }

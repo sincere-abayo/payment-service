@@ -170,6 +170,12 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
     apiKey: 'kitovu-api-key',
     apiSecret: 'kitovu-api-secret',
     callbackUrl: 'https://api.example.com/webhooks/providers/kitovupay/disbursement',
+    collectionWalletId: 'your-collection-wallet-id',
+    disbursementWalletId: 'your-disbursement-wallet-id',
+  },
+  ADM_WLTXFR_7K2M: {
+    amount: 50000,
+    narration: 'Transfer from collection to disbursement wallet',
   },
 };
 
@@ -553,9 +559,21 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
     apiKey: '***-key',
     apiSecret: '***-secret',
     callbackUrl: 'https://api.example.com/webhooks/providers/kitovupay/disbursement',
+    collectionWalletId: 'your-collection-wallet-id',
+    disbursementWalletId: 'your-disbursement-wallet-id',
   },
   ADM_SETKTV_1A2B: {
     message: 'KitovuPay settings updated',
+  },
+  ADM_WLTXFR_7K2M: {
+    route: 'COLLECTION_TO_DISBURSEMENT',
+    fromWalletId: 'your-collection-wallet-id',
+    toWalletId: 'your-disbursement-wallet-id',
+    amount: 50000,
+    narration: 'Transfer from collection to disbursement wallet',
+    transactionId: 'WTX123456789',
+    status: 'completed',
+    message: 'Wallet transfer completed successfully',
   },
 };
 

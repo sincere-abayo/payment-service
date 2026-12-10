@@ -144,6 +144,9 @@ model KitovuPayConfig {
   apiKey      String   @default("")
   apiSecret   String   @default("")
   callbackUrl String   @default("")
+  /// Merchant wallet app IDs used by ADM_WLTXFR_7K2M (collection -> disbursement).
+  collectionWalletId   String @default("")
+  disbursementWalletId String @default("")
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
