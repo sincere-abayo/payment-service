@@ -8,6 +8,7 @@ import { XentryPayHelper } from '../payment/xentry-pay/xentry-pay.helper';
 import { KitovuPayHelper } from '../payment/kitovupay/kitovupay.helper';
 import { fromPrismaPaymentProvider } from '../payment/payment-provider.mapper';
 import { PaymentProviderName } from '../payment/payment-provider.types';
+import { KitovuPayNameMismatchError } from '../payment/kitovupay/kitovupay.provider';
 import { buildCustomerRef } from '../payment/xentry-pay/customer-ref';
 import {
   DISBURSEMENT_QUEUE,
@@ -173,7 +174,10 @@ export class DisbursementProcessor extends WorkerHost {
         data: {
           status: JobStatus.FAILED,
           failReason: reason,
-          validatedRecipientName: this.extractValidatedRecipientName(reason),
+          validatedRecipientName:
+            error instanceof KitovuPayNameMismatchError
+              ? error.registeredName
+              : this.extractValidatedRecipientName(reason),
         },
       });
 

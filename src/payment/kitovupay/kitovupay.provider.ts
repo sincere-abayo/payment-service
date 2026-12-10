@@ -3,6 +3,23 @@ import { MoneyMovementInput, MoneyMovementResult, PaymentProvider, PaymentProvid
 import { KitovuPayConfigService } from './kitovupay-config.service';
 import { KitovuPayHelper, KitovuPayHttpError } from './kitovupay.helper';
 import { resolveTelecomProviderId, TELECOM_PROVIDER_IDS } from '../telecom-provider';
+import { compareNames } from './name-match';
+
+/** Payout refused before submission because the tenant's recipient name does
+ * not match the wallet's registered holder name. Deliberately not phrased like
+ * a provider "correct registered name is" rejection, so the name-mismatch
+ * auto-retry never resubmits it with the registered name. */
+export class KitovuPayNameMismatchError extends BadRequestException {
+  constructor(readonly suppliedName: string, readonly registeredName: string) {
+    super(
+      `Recipient name mismatch: "${suppliedName}" does not match the wallet's registered holder "${registeredName}". ` +
+        'Payout not sent; check the phone number or send the registered name.',
+    );
+  }
+}
+
+/** Set KITOVUPAY_NAME_CHECK=off to pay with the verified name without comparing. */
+const NAME_CHECK_ENABLED = (process.env.KITOVUPAY_NAME_CHECK ?? 'on').trim().toLowerCase() !== 'off';
 
 type KitovuInitiationResponse = {
   success?: boolean;
@@ -105,7 +122,11 @@ export class KitovuPayProvider implements PaymentProvider {
 
     const recipientNumber = this.formatAccountNumber(rail, input.phone);
     const verifiedName = await this.lookupName(rail, recipientNumber);
-    const recipientName = (verifiedName || input.recipientName)?.trim();
+    const suppliedName = input.recipientName?.trim();
+    if (NAME_CHECK_ENABLED && verifiedName && suppliedName && !compareNames(suppliedName, verifiedName).matches) {
+      throw new KitovuPayNameMismatchError(suppliedName, verifiedName);
+    }
+    const recipientName = (verifiedName || suppliedName)?.trim();
     const validated = verifiedName ? { validatedAccountName: verifiedName } : {};
     if (!recipientName) {
       throw new BadRequestException(

@@ -340,7 +340,30 @@ routed to `kitovupay`. `name` and `chargeReceiverName` are optional: before each
 payout the service looks up the wallet's registered holder name with KitovuPay
 number verification and pays using that name. The verified name is returned per
 job as `validatedRecipientName`; your `name` is kept in `recipientName` and is only
-used if verification is unavailable. To show the holder name to a user before they
+used if verification is unavailable.
+
+**Name check.** When you send `name` and the wallet is verified, the two must match
+or the job fails before any money is sent, with `failReason`
+`Recipient name mismatch: "<your name>" does not match the wallet's registered holder "<registered name>"…`
+and `validatedRecipientName` set to the registered name. Matching ignores case,
+accents, punctuation, word order and extra registered given names, and tolerates
+small typos: at least two of your words (or your only word) must appear in the
+registered name. `"Abayo Sincere"` matches `"Sincere Aime Margot ABIREBEYE ABAYO"`;
+`"Alice Uwase"` does not match `"Noel IMANISHIMWE"`. A failed job is never retried
+automatically: confirm the phone number, then submit a new batch. Omit `name` to
+skip the check and pay the verified holder.
+
+**Name fields on every job** (in `DSB_STATUS_4E5F`, `WDR_STATUS_7G8H`,
+`TNT_BTCHSTS_2C2D` and the `batch.completed` webhook):
+
+| Field | Meaning |
+|---|---|
+| `sentName` | The name you submitted, or `null` if you sent none |
+| `registeredName` | The wallet's registered holder name from the provider, or `null` if none was returned |
+| `nameMatch` | `true` / `false` under the matching rules above, or `null` when either name is missing |
+
+`recipientName` and `validatedRecipientName` are still returned unchanged for
+existing integrations. To show the holder name to a user before they
 confirm, call `WLT_VERIFY_3K4M` with `{ "apiKey": "<TENANT_KEY>", "phone": "07…" }`
 — it returns `{ "phone", "network": "mtn"|"airtel", "accountName", "verified": true }`. Rwanda MTN (`078`/`079`)
 and Airtel (`072`/`073`) are supported; the service formats each number for the

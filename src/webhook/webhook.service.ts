@@ -16,6 +16,7 @@ import {
   JOB_SEND_WEBHOOK,
   WEBHOOK_QUEUE,
 } from '../queue/queue.module';
+import { jobNameFields } from '../disbursement/job-names';
 
 type CallbackPayload = {
   externalId?: string;
@@ -570,6 +571,7 @@ export class WebhookService {
         mtnRef: job.mtnRef,
         recipientName: job.recipientName,
         validatedRecipientName: job.validatedRecipientName,
+        ...jobNameFields(job),
         telecomProviderId: job.telecomProviderId,
         failReason: job.failReason,
       })),

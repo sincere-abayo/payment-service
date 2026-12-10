@@ -16,6 +16,7 @@ import { PaymentProviderName } from '../payment/payment-provider.types';
 import { toPrismaPaymentProvider } from '../payment/payment-provider.mapper';
 import { resolveTelecomProviderId } from '../payment/telecom-provider';
 import { PrismaService } from '../prisma/prisma.service';
+import { jobNameFields } from './job-names';
 
 type RecipientInput = {
   phone: string;
@@ -308,6 +309,7 @@ export class DisbursementService {
         mtnRef: job.mtnRef,
         recipientName: job.recipientName,
         validatedRecipientName: job.validatedRecipientName,
+        ...jobNameFields(job),
         telecomProviderId: job.telecomProviderId,
         failReason: job.failReason,
       })),
@@ -519,11 +521,6 @@ export class DisbursementService {
     return key;
   }
 
-  /**
-   * Normalize Rwandan MSISDNs to local 0-prefixed format before persisting and
-   * sending to the provider: '+250785988465' / '250785988465' / '0785988465'
-   * all become '0785988465'. Any other format is passed through unchanged.
-   */
   private requireNonNegativeInteger(value: unknown, field: string): number {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
       throw new BadRequestException(`${field} must be a whole number of 0 or more`);
@@ -531,6 +528,11 @@ export class DisbursementService {
     return value;
   }
 
+  /**
+   * Normalize Rwandan MSISDNs to local 0-prefixed format before persisting and
+   * sending to the provider: '+250785988465' / '250785988465' / '0785988465'
+   * all become '0785988465'. Any other format is passed through unchanged.
+   */
   private normalizePhone(value: string): string {
     const compact = value.trim().replace(/[\s()-.]/g, '');
     const plusLocal = /^\+250(\d{9})$/.exec(compact);

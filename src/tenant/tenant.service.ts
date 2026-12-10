@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { jobNameFields } from '../disbursement/job-names';
 
 @Injectable()
 export class TenantService {
@@ -101,6 +102,7 @@ export class TenantService {
         mtnRef: job.mtnRef,
         recipientName: job.recipientName,
         validatedRecipientName: job.validatedRecipientName,
+        ...jobNameFields(job),
         failReason: job.failReason,
       })),
       createdAt: batch.createdAt,
