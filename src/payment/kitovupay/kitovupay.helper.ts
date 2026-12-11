@@ -94,7 +94,7 @@ export class KitovuPayHelper {
   }): Promise<Record<string, unknown>> {
     return this.request(
       'POST',
-      '/merchant-transaction-report/ind-merchant-balance-toDatesMerchant',
+      '/merchant-transaction-report/ind-merchant-balance-toDatesMerchantAPI',
       body,
     ) as Promise<Record<string, unknown>>;
   }

@@ -901,7 +901,7 @@ large payout run, to check the disbursement wallet can cover it.
 
 - `available` is what can be spent (paid out, or transferred with `ADM_WLTXFR_7K2M`).
   `current` also includes amounts not yet cleared; `pending` is reserved/clearing.
-- Calls `POST /merchant-transaction-report/ind-merchant-balance-toDatesMerchant` once
+- Calls `POST /merchant-transaction-report/ind-merchant-balance-toDatesMerchantAPI` once
   per wallet (`wallet_type` `COLLECTION` / `DISBURSEMENT`, the stored wallet IDs and
   `merchantId`). Wallet IDs cannot be passed in the request.
 - The two wallets are queried independently: if one call fails, that wallet comes back
