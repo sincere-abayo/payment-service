@@ -1,140 +1,185 @@
-# Tenant Guide — How Payouts Are Funded
+# Tenant Guide: How Payouts Are Funded
 
-**Base URL:** `https://payments.transpip.com` · **Applies from:** 10 December 2026
+**Base URL:** `https://payments.transpip.com`
 
-This guide explains where the money for your payouts and withdrawals comes from, what
-happens when there is not enough, and what you should do about it. It applies to
-payments routed to KitovuPay (`provider: "kitovupay"`).
+This guide covers payouts and withdrawals routed to KitovuPay (`provider: "kitovupay"`). It explains where the money comes from, the fees, and how to make one call that collects from a payer and then pays several people.
 
 > Related: [Disbursement & withdrawal guide](TENANT_DISBURSEMENT_GUIDE.md) ·
 > [Payout status guide](TENANT_DISBURSEMENT_STATUS_GUIDE.md) ·
-> [Application guideline](TENANT_APPLICATION_GUIDELINE.md) ·
-> [December 2026 changes](TENANT_API_CHANGES_2026-12.md)
+> [Application guideline](TENANT_APPLICATION_GUIDELINE.md)
 
 ---
 
 ## 1. Summary
 
-- Payouts (`DSB_INIT_3C4D`) and withdrawals (`WDR_INIT_5E6F`) are paid from the
-  platform's **disbursement wallet** at KitovuPay — not from your customers, and not
-  from a sender phone.
-- Money you collect (`COL_INIT_8A9B`) lands in a separate **collection wallet**.
-  It does **not** fund payouts automatically.
-- The platform operator moves money from the collection wallet to the disbursement
-  wallet. **Tenants cannot trigger this transfer through the API** and there is no
-  balance command for tenants.
-- If the disbursement wallet does not hold enough, the payout **fails** — nothing is
-  sent to the recipient. Contact operations to top up, then resubmit.
+- You have **two balances** with us:
+  - **collection**: what you have collected;
+  - **disbursement**: what is available for payouts.
 
-## 2. How money flows
+  Check them with `LDG_BAL_1K2L`.
+- A payout (`DSB_INIT_3C4D`) can be funded in two ways:
+  - **From your balance** (`autoCollect: false`, the default). If your disbursement balance is short, the missing amount is **moved automatically** from your collection balance.
+  - **Collect first** (`autoCollect: true`). We ask a `fundingPhone` to pay. Once the payer approves, the money is moved and every payout is sent, with no further calls from you.
+- **Fees:**
+  - **400 RWF per payout**, on any amount. By default it is deducted from what the recipient receives.
+  - **3% per collection.** With `autoCollect`, the payer covers it by default.
+- Use `DSB_QUOTE_6H7J` to see the exact figures before you send anything.
 
-```
- Customers ──COL_INIT_8A9B──▶ COLLECTION wallet
-                                    │
-                                    │  wallet transfer (operator only)
-                                    ▼
-                             DISBURSEMENT wallet ──DSB_INIT_3C4D / WDR_INIT_5E6F──▶ Recipients
-```
+## 2. Fees
 
-| Wallet | Filled by | Used for |
-|---|---|---|
-| Collection | Successful collections, minus KitovuPay's collection fee | Source for operator top-ups |
-| Disbursement | Operator transfers from the collection wallet | Every payout and withdrawal |
+| Fee | Amount | Who pays by default | Options |
+|---|---|---|---|
+| Payout fee | 400 RWF per recipient | `payoutFeeBearer: "RECIPIENT"`: deducted from the recipient's amount | `"SENDER"`: your balance pays amount + 400 |
+| Collection fee | 3% of the collected amount | `collectionFeeBearer: "PAYER"` (autoCollect only): the funding phone pays amount + 3% | — |
 
-Points to note:
+With `RECIPIENT`, every recipient amount must be **more than 400 RWF**.
 
-- **Fees reduce what arrives.** KitovuPay deducts its fee before crediting the
-  collection wallet, so collecting 1 000 RWF makes less than 1 000 RWF available.
-- **Funding is not instant.** A successful collection only becomes payout money after
-  the operator moves it. Plan large payout runs with operations in advance.
-- **The disbursement wallet is shared.** It is held at the platform level; agree your
-  funding and settlement arrangement with the operator.
+### Worked example: 500 000 RWF to 3 people, payer covers 3%, recipients cover 400
 
-## 3. When the wallet runs short
+| Recipient | You send | Fee | Recipient receives |
+|---|---|---|---|
+| 0781111111 | 200 000 | 400 | **199 600** |
+| 0782222222 | 200 000 | 400 | **199 600** |
+| 0733333333 | 100 000 | 400 | **99 600** |
+| **Total** | **500 000** | 1 200 | 498 800 |
 
-The service does not reject a payout up front for low balance — it cannot see the
-wallet balance. The payout is submitted, KitovuPay refuses it, and the job ends as
-`FAILED`. **No money is sent** to that recipient.
+The funding phone is asked for **515 464 RWF**:
+- 500 000 for the payouts;
+- 15 464 collection fee.
 
-Recognise it from the job's `failReason` (via `DSB_STATUS_4E5F`, `WDR_STATUS_7G8H` or
-the `batch.completed` / `withdrawal.completed` webhook). It contains
-**`Insufficient Funds`**, for example:
+Why not 515 000? The 3% is taken from the amount collected. 3% of 515 000 is 15 450, which leaves only 499 550, so 450 RWF short. We gross the amount up so that exactly 500 000 arrives.
 
-```text
-KitovuPay disbursement rejected: KitovuPay HTTP 400: Insufficient Funds …
-```
-
-In a multi-recipient batch, some payouts may succeed and later ones fail as the
-balance runs out; the batch then ends `PARTIALLY_FAILED`. Always check each job.
-
-## 4. What to do
-
-1. **Do not retry automatically.** Retrying an underfunded payout fails again.
-2. **Contact operations** with the `batchId`s and the total amount you need to pay.
-3. **Wait for confirmation** that the disbursement wallet has been topped up.
-4. **Resubmit only the failed recipients** in a new `DSB_INIT_3C4D` / `WDR_INIT_5E6F`
-   request with a **new `idempotencyKey`**. Reusing the old key returns the old,
-   failed batch.
+## 3. Option A: pay from your balance (`autoCollect: false`)
 
 ```json
 {
   "apiKey": "<YOUR_TENANT_API_KEY>",
-  "idempotencyKey": "payout-2026-12-10-retry-1",
+  "idempotencyKey": "payroll-2026-12-31",
   "userPseudoId": "user-123",
-  "totalAmount": 1500,
+  "totalAmount": 500000,
+  "payoutFeeBearer": "RECIPIENT",
   "recipients": [
-    { "phone": "0788000001", "amount": 1500, "name": "Jane Doe" }
+    { "phone": "0781111111", "amount": 200000 },
+    { "phone": "0782222222", "amount": 200000 },
+    { "phone": "0733333333", "amount": 100000 }
   ]
 }
 ```
 
-Never resubmit a job that is still `QUEUED` or `PROCESSING`, or one that failed with
-`Provider status not confirmed within 24 hours` — it may still be paid. Ask
-operations first.
+What happens:
 
-## 5. Backend checklist
+1. We work out what this batch needs from your disbursement balance: 500 000 in this example.
+2. If your disbursement balance is short, the difference is moved from your collection balance.
+3. If both balances together are still not enough, the request is rejected with **HTTP 400** `Insufficient balance: …` and nothing is created or sent.
+4. The cost of each payout is reserved straight away, so two batches cannot spend the same money.
+5. If a payout fails, its reservation is returned to your disbursement balance.
 
-There are **no new commands to call**. The work is only in how your backend handles a
-failed payout:
+## 4. Option B: collect first, then pay (`autoCollect: true`)
 
-- [ ] **Detect it.** When you read a job (`DSB_STATUS_4E5F`, `WDR_STATUS_7G8H`, or the
-      `batch.completed` / `withdrawal.completed` webhook), check whether `failReason`
-      contains `Insufficient Funds`. Match on that phrase, not the full message.
-- [ ] **Handle per recipient.** A batch can end `PARTIALLY_FAILED`. Update each job
-      separately; do not mark the whole batch as paid or as failed.
-- [ ] **Exclude it from auto-retry.** If you retry failed payouts automatically, skip this
-      case; it keeps failing until the wallet is topped up.
-- [ ] **Alert a person.** Send an alert or open a manual-review item with the `batchId`
-      and the amount, so someone contacts operations.
-- [ ] **Resubmit after top-up.** After operations confirms the top-up, send only the
-      failed recipients, with a **new** `idempotencyKey`. A person can trigger this
-      (for example a "resend" button) or a job can.
-- [ ] **Guard against double payment.** Never resubmit a job that is `QUEUED`,
-      `PROCESSING`, or failed with `Provider status not confirmed within 24 hours`.
+Use this when the person funding the payouts pays from their phone at the moment of sending, for example "pay 500 000 to these 3 people".
 
-If your backend already handles failed payouts properly, the minimum change is the
-first, third and fourth items: detect `Insufficient Funds`, skip auto-retry, alert a
-person.
+```json
+{
+  "apiKey": "<YOUR_TENANT_API_KEY>",
+  "idempotencyKey": "payout-order-8841",
+  "userPseudoId": "user-123",
+  "totalAmount": 500000,
+  "autoCollect": true,
+  "fundingPhone": "0788111111",
+  "fundingName": "Jean Mugabo",
+  "collectionFeeBearer": "PAYER",
+  "payoutFeeBearer": "RECIPIENT",
+  "recipients": [
+    { "phone": "0781111111", "amount": 200000 },
+    { "phone": "0782222222", "amount": 200000 },
+    { "phone": "0733333333", "amount": 100000 }
+  ]
+}
+```
 
-## 6. Good practice
+Response (abridged):
 
-- **Tell operations before large payout runs** (salaries, end-of-month), with the
-  date and expected total, so the wallet is funded in time.
-- **Alert on `Insufficient Funds`** in your monitoring so it reaches a person quickly.
-- **Keep your own ledger** of collected and paid-out amounts per `userPseudoId`; the
-  service does not keep a per-tenant balance.
-- **Reconcile** with `TNT_LSTBTCH_1A1B` and the job fields `amount`, `status`,
-  `mtnRef` and `failReason`.
+```json
+{
+  "batchId": "0c4b8e06-…",
+  "status": "AWAITING_FUNDING",
+  "autoCollect": true,
+  "fundingCollectionId": "ac035010-…",
+  "totalAmount": 500000,
+  "totalPayoutFees": 1200,
+  "recipientsReceive": 498800,
+  "funding": { "collectionFeeBearer": "PAYER", "payerPays": 515464, "collectionFee": 15464 },
+  "recipients": [
+    { "phone": "0781111111", "requestedAmount": 200000, "payoutFee": 400, "receives": 199600 }
+  ],
+  "message": "0788111111 will be asked to approve 515464 RWF; the 3 payouts start automatically once it is paid."
+}
+```
 
-## 7. FAQ
+Batch status:
 
-**Can I check the wallet balance?** No. Balances are only visible to the operator.
+| Status | Meaning |
+|---|---|
+| `AWAITING_FUNDING` | Waiting for the funding phone to approve the payment |
+| `PROCESSING` | Paid; payouts are being sent |
+| `COMPLETED` / `PARTIALLY_FAILED` | Final. Check each job, as for any batch |
+| `FUNDING_FAILED` | The payer did not pay (declined, timed out, insufficient funds). **No payout was sent.** Every job is `FAILED` with the reason. |
+| `FUNDING_ON_HOLD` | Paid, but our internal transfer needs a manual check by operations. Payouts start once it is confirmed. Do **not** resubmit. |
 
-**Can I move my collections into payouts myself?** No. Wallet transfers are an
-operator action, so that payout funding stays under one controlled process.
+You get **one** `batch.completed` webhook at the end, including when funding fails. No separate `collection.completed` webhook is sent for the funding collection.
 
-**Do collections pay out automatically?** No. Collected money stays in the collection
-wallet until the operator moves it.
+If some payouts fail after funding, their money goes back to your **disbursement balance**, not to the payer. You can resend it to the corrected recipients with `autoCollect: false`. If the funding collection succeeds but a later step is refused, the collected money stays in your **collection balance**.
 
-**Does a failed payout cost anything?** No money is sent when KitovuPay refuses a
-payout for insufficient funds.
+## 5. Preview: `DSB_QUOTE_6H7J`
+
+`DSB_QUOTE_6H7J` takes the same body as `DSB_INIT_3C4D`; `idempotencyKey` and `userPseudoId` are not needed. It creates nothing. It returns:
+- the fee breakdown;
+- what each recipient receives;
+- for `autoCollect: true`, what the payer pays;
+- for `autoCollect: false`, your balances and how much would be moved from collection.
+
+Show these figures to your user before they confirm.
+
+## 6. Balances and history
+
+| Command | Body | Returns |
+|---|---|---|
+| `LDG_BAL_1K2L` | `{ "apiKey" }` | `{ collection, disbursement, total }` in RWF |
+| `LDG_HIST_3M4N` | `{ "apiKey", "wallet"?: "COLLECTION"\|"DISBURSEMENT", "limit"?: 1-200, "before"?: ISO date }` | `{ entries: [...] }`, newest first |
+
+Entry reasons:
+
+| Reason | Meaning |
+|---|---|
+| `COLLECTION_RECEIVED` | A successful collection, net of the 3% fee |
+| `TRANSFER_OUT` / `TRANSFER_IN` | Money moved from collection to disbursement |
+| `TRANSFER_REVERSAL` | A refused move was returned to collection |
+| `PAYOUT_HOLD` | A payout's cost reserved |
+| `PAYOUT_REFUND` | A failed payout's reservation returned |
+| `OPENING_BALANCE` / `ADJUSTMENT` | Entries posted by operations |
+
+Ordinary collections (`COL_INIT_8A9B`) credit your collection balance with the amount **minus 3%**.
+
+## 7. Withdrawals
+
+`WDR_INIT_5E6F` works like Option A for one recipient:
+- it is paid from your balance, with an automatic shortfall move;
+- `payoutFeeBearer` defaults to `RECIPIENT`, so a 5 000 RWF withdrawal delivers 4 600.
+
+The response includes `providerFee`, `totalChargedToTenant` and `amountToRecipient`.
+
+## 8. Backend checklist
+
+- [ ] Read `requestedAmount`, `providerFee` and `amount` (= what the recipient received) on each job, from `DSB_STATUS_4E5F` or the webhook.
+- [ ] Handle the new batch statuses `AWAITING_FUNDING`, `FUNDING_FAILED` and `FUNDING_ON_HOLD`.
+- [ ] Treat HTTP 400 `Insufficient balance` as "top up first", not as a retryable error.
+- [ ] On `FUNDING_FAILED`, ask the payer to try again with a **new** `idempotencyKey`.
+- [ ] Never resubmit a batch that is `AWAITING_FUNDING`, `PROCESSING` or `FUNDING_ON_HOLD`.
+
+## 9. FAQ
+
+**Can the platform cover the fees instead?** `payoutFeeBearer: "PLATFORM"` and `collectionFeeBearer: "PLATFORM"` are available only when agreed with operations, and only while the platform's own balance can cover them.
+
+**How long does the payer have to approve?** The mobile-money prompt follows the operator's usual timeout. A collection with no answer is failed after 24 hours, which makes the batch `FUNDING_FAILED`.
+
+**Does a failed payout cost me the 400?** No. The whole reservation, including the fee, is returned to your disbursement balance.

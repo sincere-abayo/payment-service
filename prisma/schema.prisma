@@ -37,19 +37,19 @@ model AdminAction {
 }
 
 model TenantApp {
-  id          String              @id @default(uuid())
-  name        String
-  email       String              @unique
-  webhookUrl     String?
-  webhookSecret  String?
-  status         TenantStatus        @default(PENDING)
-  itecAccountType ItecAccountType   @default(NORMAL)
-  createdAt   DateTime            @default(now())
-  updatedAt   DateTime            @updatedAt
-  apiKeys     ApiKey[]
-  batches     DisbursementBatch[]
-  collections Collection[]
-  webhookLogs WebhookLog[]
+  id              String              @id @default(uuid())
+  name            String
+  email           String              @unique
+  webhookUrl      String?
+  webhookSecret   String?
+  status          TenantStatus        @default(PENDING)
+  itecAccountType ItecAccountType     @default(NORMAL)
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+  apiKeys         ApiKey[]
+  batches         DisbursementBatch[]
+  collections     Collection[]
+  webhookLogs     WebhookLog[]
 
   @@map("tenant_apps")
 }
@@ -74,12 +74,15 @@ enum PaymentProvider {
 }
 
 model ProviderFeeConfig {
-  id        String          @id @default(uuid())
-  provider  PaymentProvider @unique
-  fixedFee  Int             @default(0)
-  enabled   Boolean         @default(true)
-  createdAt DateTime        @default(now())
-  updatedAt DateTime        @updatedAt
+  id               String          @id @default(uuid())
+  provider         PaymentProvider @unique
+  /// Flat fee the provider takes per payout (KitovuPay: 400 RWF).
+  fixedFee         Int             @default(0)
+  /// Fee the provider keeps from each collection, in basis points (300 = 3%).
+  collectionFeeBps Int             @default(0)
+  enabled          Boolean         @default(true)
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
 
   @@map("provider_fee_configs")
 }
@@ -139,18 +142,18 @@ model MtnPayConfig {
 
 /// KitovuPay merchant API credentials and inbound callback URL.
 model KitovuPayConfig {
-  id          String   @id @default("main")
-  baseUrl     String   @default("https://gateway.uat.kitovupay.com")
-  apiKey      String   @default("")
-  apiSecret   String   @default("")
-  callbackUrl String   @default("")
+  id                   String   @id @default("main")
+  baseUrl              String   @default("https://gateway.uat.kitovupay.com")
+  apiKey               String   @default("")
+  apiSecret            String   @default("")
+  callbackUrl          String   @default("")
   /// Merchant wallet app IDs used by ADM_WLTXFR_7K2M (collection -> disbursement).
-  collectionWalletId   String @default("")
-  disbursementWalletId String @default("")
+  collectionWalletId   String   @default("")
+  disbursementWalletId String   @default("")
   /// KitovuPay merchant ID (24 chars), required by the wallet balance report.
-  merchantId           String @default("")
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  merchantId           String   @default("")
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 
   @@map("kitovu_pay_configs")
 }
@@ -174,24 +177,36 @@ enum ApiKeyStatus {
 }
 
 model DisbursementBatch {
-  id             String            @id @default(uuid())
-  tenantId       String
-  idempotencyKey String?
-  provider       PaymentProvider   @default(ITEC)
-  userPseudoId   String
-  senderPhone    String?
-  totalAmount    Int
-  totalCharges   Int
-  chargeReceiver String?
-  providerFee    Int               @default(0)
-  totalCharged   Int               @default(0)
-  status         BatchStatus       @default(PENDING)
-  isWithdraw     Boolean           @default(false)
-  createdAt      DateTime          @default(now())
-  updatedAt      DateTime          @updatedAt
-  tenant         TenantApp         @relation(fields: [tenantId], references: [id])
-  jobs           DisbursementJob[]
-  webhookLogs    WebhookLog[]
+  id                  String               @id @default(uuid())
+  tenantId            String
+  idempotencyKey      String?
+  provider            PaymentProvider      @default(ITEC)
+  userPseudoId        String
+  senderPhone         String?
+  totalAmount         Int
+  totalCharges        Int
+  chargeReceiver      String?
+  /// Sum of per-payout provider fees.
+  providerFee         Int                  @default(0)
+  /// Total debited from the tenant's DISBURSEMENT ledger account.
+  totalCharged        Int                  @default(0)
+  status              BatchStatus          @default(PENDING)
+  isWithdraw          Boolean              @default(false)
+  /// Who pays the per-payout provider fee (KitovuPay ledger batches only).
+  payoutFeeBearer     PayoutFeeBearer?
+  /// autoCollect batches: who pays the collection fee, and the funding collection.
+  collectionFeeBearer CollectionFeeBearer?
+  autoCollect         Boolean              @default(false)
+  fundingCollectionId String?              @unique
+  /// Gross amount requested from the funding phone and the collection fee inside it.
+  fundingAmount       Int?
+  fundingFee          Int?
+  fundingCollection   Collection?          @relation("BatchFunding", fields: [fundingCollectionId], references: [id])
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  tenant              TenantApp            @relation(fields: [tenantId], references: [id])
+  jobs                DisbursementJob[]
+  webhookLogs         WebhookLog[]
 
   @@unique([tenantId, idempotencyKey])
   @@index([tenantId])
@@ -205,37 +220,63 @@ model DisbursementBatch {
 
 enum BatchStatus {
   PENDING
+  /// autoCollect: waiting for the funding collection to be approved.
+  AWAITING_FUNDING
   PROCESSING
   COMPLETED
   PARTIALLY_FAILED
+  /// autoCollect: the funding collection failed or the wallet transfer was refused.
+  FUNDING_FAILED
+  /// autoCollect: the wallet transfer outcome is unknown; an admin must resolve it.
+  FUNDING_ON_HOLD
+}
+
+enum PayoutFeeBearer {
+  /// The fee is deducted from what the recipient receives.
+  RECIPIENT
+  /// The sender pays amount + fee.
+  SENDER
+  /// The platform's DISBURSEMENT account absorbs the fee.
+  PLATFORM
+}
+
+enum CollectionFeeBearer {
+  /// The funding phone pays amount + fee, so the full amount arrives.
+  PAYER
+  /// The platform's COLLECTION account tops up the fee.
+  PLATFORM
 }
 
 model DisbursementJob {
-  id           String            @id @default(uuid())
-  batchId      String
-  phone        String
-  amount       Int
-  jobType      JobType
-  providerFee  Int               @default(0)
-  totalCharged Int               @default(0)
-  status       JobStatus         @default(QUEUED)
-  mtnRef       String?
+  id                     String            @id @default(uuid())
+  batchId                String
+  phone                  String
+  /// Amount sent to the provider, i.e. what the recipient receives.
+  amount                 Int
+  /// Amount the tenant asked to pay this recipient (before a RECIPIENT fee deduction).
+  requestedAmount        Int?
+  jobType                JobType
+  providerFee            Int               @default(0)
+  /// Debited from the tenant's DISBURSEMENT ledger account for this payout.
+  totalCharged           Int               @default(0)
+  status                 JobStatus         @default(QUEUED)
+  mtnRef                 String?
   /// Recipient account name as validated by the provider (Xentry validatedAccountName).
-  recipientName String?
+  recipientName          String?
   /// Registered account name parsed from a provider name-mismatch rejection
   /// (Xentry "Correct Registered name is : ..."); tenants use it to correct beneficiary data.
   validatedRecipientName String?
   /// Wallet network sent to the provider (e.g. 63510 MTN, 63514 Airtel). Resolved
   /// from the phone prefix when the caller does not supply it.
-  telecomProviderId String?
+  telecomProviderId      String?
   /// KitovuPay requires a globally unique seven-digit transaction externalId.
-  kitovuExternalId String? @unique
+  kitovuExternalId       String?           @unique
   /// Number of automatic name-mismatch resubmissions already performed for this job.
-  nameRetryCount    Int               @default(0)
-  failReason   String?
-  createdAt    DateTime          @default(now())
-  updatedAt    DateTime          @updatedAt
-  batch        DisbursementBatch @relation(fields: [batchId], references: [id])
+  nameRetryCount         Int               @default(0)
+  failReason             String?
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+  batch                  DisbursementBatch @relation(fields: [batchId], references: [id])
 
   @@index([batchId])
   @@index([status])
@@ -255,22 +296,23 @@ enum JobStatus {
 }
 
 model Collection {
-  id             String           @id @default(uuid())
-  tenantId       String
-  idempotencyKey String?
-  provider       PaymentProvider  @default(ITEC)
-  userPseudoId   String
-  phone          String
-  amount         Int
-  status         CollectionStatus @default(QUEUED)
-  mtnRef         String?
+  id               String             @id @default(uuid())
+  tenantId         String
+  idempotencyKey   String?
+  provider         PaymentProvider    @default(ITEC)
+  userPseudoId     String
+  phone            String
+  amount           Int
+  status           CollectionStatus   @default(QUEUED)
+  mtnRef           String?
   /// KitovuPay requires a unique six-digit externalId per collection.
-  kitovuExternalId String?        @unique
-  failReason     String?
-  createdAt      DateTime         @default(now())
-  updatedAt      DateTime         @updatedAt
-  tenant         TenantApp        @relation(fields: [tenantId], references: [id])
-  webhookLog     WebhookLog?
+  kitovuExternalId String?            @unique
+  failReason       String?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  tenant           TenantApp          @relation(fields: [tenantId], references: [id])
+  webhookLog       WebhookLog?
+  fundsBatch       DisbursementBatch? @relation("BatchFunding")
 
   @@unique([tenantId, idempotencyKey])
   @@index([tenantId])
@@ -331,4 +373,86 @@ model ProviderWebhookEvent {
   @@unique([provider, idempotencyKey])
   @@index([createdAt])
   @@map("provider_webhook_events")
+}
+
+enum LedgerWallet {
+  COLLECTION
+  DISBURSEMENT
+}
+
+enum LedgerReason {
+  OPENING_BALANCE
+  ADJUSTMENT
+  /// Net amount of a successful collection (gross minus provider fee).
+  COLLECTION_RECEIVED
+  /// Platform covers the collection fee of an autoCollect batch (PLATFORM bearer).
+  COLLECTION_FEE_SUBSIDY
+  TRANSFER_OUT
+  TRANSFER_IN
+  TRANSFER_REVERSAL
+  /// Amount + fee held from DISBURSEMENT when a payout is queued.
+  PAYOUT_HOLD
+  /// Platform pays a payout fee (PLATFORM bearer).
+  PAYOUT_FEE_SUBSIDY
+  /// A failed payout returns its hold.
+  PAYOUT_REFUND
+}
+
+enum WalletTransferStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  /// KitovuPay did not answer clearly; an admin must check the portal and resolve it.
+  UNKNOWN
+}
+
+/// One balance per owner (tenant ID or "PLATFORM") per KitovuPay wallet.
+/// Invariant: sum of balances per wallet == KitovuPay wallet balance (minus in-flight payouts).
+model LedgerAccount {
+  id        String        @id @default(uuid())
+  ownerKey  String
+  wallet    LedgerWallet
+  balance   Int           @default(0)
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+  entries   LedgerEntry[]
+
+  @@unique([ownerKey, wallet])
+  @@map("ledger_accounts")
+}
+
+/// Append-only. (accountId, reason, reference) is unique so every posting is idempotent.
+model LedgerEntry {
+  id           String        @id @default(uuid())
+  accountId    String
+  amount       Int
+  balanceAfter Int
+  reason       LedgerReason
+  reference    String
+  note         String?
+  createdAt    DateTime      @default(now())
+  account      LedgerAccount @relation(fields: [accountId], references: [id])
+
+  @@unique([accountId, reason, reference])
+  @@index([accountId, createdAt])
+  @@map("ledger_entries")
+}
+
+/// A real KitovuPay collection -> disbursement wallet transfer and the ledger owner it moved money for.
+model WalletTransfer {
+  id               String               @id @default(uuid())
+  ownerKey         String
+  amount           Int
+  /// Idempotency key, e.g. "batch:<id>" or "shortfall:<idempotencyKey>".
+  reference        String               @unique
+  narration        String
+  status           WalletTransferStatus @default(PENDING)
+  error            String?
+  providerResponse Json?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  @@index([status])
+  @@index([ownerKey, createdAt])
+  @@map("wallet_transfers")
 }

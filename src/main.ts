@@ -83,8 +83,11 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
     idempotencyKey: 'idem_20260403_0001',
     userPseudoId: 'user_abc123',
     totalAmount: 35000,
-    // Recipients only: every payout (including any fee) is a recipient,
-    // funded from the provider wallet.
+    // KitovuPay: autoCollect=false pays from your ledger balance (a disbursement
+    // shortfall is moved from your collection balance automatically).
+    // autoCollect=true + fundingPhone collects first, then pays out.
+    autoCollect: false,
+    payoutFeeBearer: 'RECIPIENT', // RECIPIENT (default) | SENDER | PLATFORM
     recipients: [
       { phone: '0781111111', amount: 2000, name: 'Alice Uwase', telecomProviderId: '63510' },
       { phone: '0782222222', amount: 3000 },
@@ -92,6 +95,26 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
       { phone: '0784444444', amount: 15000 },
       { phone: '0785555555', amount: 5000 },
     ],
+  },
+  DSB_QUOTE_6H7J: {
+    apiKey: 'momo_live_xxxxxxxxxxxxxxxxxxxx',
+    totalAmount: 500000,
+    autoCollect: true,
+    payoutFeeBearer: 'RECIPIENT',
+    collectionFeeBearer: 'PAYER',
+    recipients: [
+      { phone: '0781111111', amount: 200000 },
+      { phone: '0782222222', amount: 200000 },
+      { phone: '0733333333', amount: 100000 },
+    ],
+  },
+  LDG_BAL_1K2L: {
+    apiKey: 'momo_live_xxxxxxxxxxxxxxxxxxxx',
+  },
+  LDG_HIST_3M4N: {
+    apiKey: 'momo_live_xxxxxxxxxxxxxxxxxxxx',
+    wallet: 'DISBURSEMENT',
+    limit: 50,
   },
   DSB_STATUS_4E5F: {
     apiKey: 'momo_live_xxxxxxxxxxxxxxxxxxxx',
@@ -180,6 +203,28 @@ const COMMAND_REQUEST_EXAMPLES: Record<string, Record<string, unknown>> = {
   },
   ADM_WLTBAL_4P8Q: {
     toDate: '2026-12-10',
+  },
+  ADM_LDGBAL_5R6S: {
+    ownerKey: 'PLATFORM',
+    limit: 20,
+  },
+  ADM_LDGREC_7S8T: {},
+  ADM_LDGADJ_8T9U: {
+    ownerKey: 'PLATFORM',
+    wallet: 'COLLECTION',
+    amount: 55,
+    reason: 'OPENING_BALANCE',
+    reference: 'opening-platform-collection',
+    note: 'KitovuPay collection wallet balance when the ledger went live',
+  },
+  ADM_LDGXFR_9V1W: {
+    transferId: 'c1d2e3f4-0000-4000-8000-000000000000',
+    outcome: 'COMPLETED',
+    note: 'Confirmed in the KitovuPay portal',
+  },
+  ADM_SETFEE_2W3X: {
+    payoutFee: 400,
+    collectionFeeBps: 300,
   },
 };
 
@@ -368,10 +413,57 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
   },
   DSB_INIT_3C4D: {
     batchId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
-    status: 'PROCESSING',
-    provider: 'xentry',
-    jobCount: 5,
-    message: 'Batch accepted. 5 payouts queued.',
+    status: 'AWAITING_FUNDING',
+    provider: 'kitovupay',
+    jobCount: 3,
+    autoCollect: true,
+    fundingCollectionId: 'ac035010-bb99-4dbc-b5d4-39aff2398b35',
+    payoutFeeBearer: 'RECIPIENT',
+    payoutFeePerRecipient: 400,
+    totalAmount: 500000,
+    totalPayoutFees: 1200,
+    recipientsReceive: 498800,
+    tenantDisbursementDebit: 500000,
+    platformPaysPayoutFees: 0,
+    funding: {
+      collectionFeeBearer: 'PAYER',
+      collectionFeePercent: 3,
+      payerPays: 515464,
+      collectionFee: 15464,
+      platformPaysCollectionFee: 0,
+    },
+    recipients: [
+      { phone: '0781111111', requestedAmount: 200000, payoutFee: 400, receives: 199600 },
+      { phone: '0782222222', requestedAmount: 200000, payoutFee: 400, receives: 199600 },
+      { phone: '0733333333', requestedAmount: 100000, payoutFee: 400, receives: 99600 },
+    ],
+    message: '0788111111 will be asked to approve 515464 RWF; the 3 payouts start automatically once it is paid.',
+  },
+  DSB_QUOTE_6H7J: {
+    provider: 'kitovupay',
+    autoCollect: true,
+    payoutFeeBearer: 'RECIPIENT',
+    payoutFeePerRecipient: 400,
+    totalAmount: 500000,
+    totalPayoutFees: 1200,
+    recipientsReceive: 498800,
+    tenantDisbursementDebit: 500000,
+    platformPaysPayoutFees: 0,
+    funding: { collectionFeeBearer: 'PAYER', collectionFeePercent: 3, payerPays: 515464, collectionFee: 15464, platformPaysCollectionFee: 0 },
+    recipients: [
+      { phone: '0781111111', requestedAmount: 200000, payoutFee: 400, receives: 199600 },
+    ],
+  },
+  LDG_BAL_1K2L: {
+    currency: 'RWF',
+    collection: 50000,
+    disbursement: 100000,
+    total: 150000,
+  },
+  LDG_HIST_3M4N: {
+    entries: [
+      { wallet: 'DISBURSEMENT', amount: -200000, balanceAfter: 300000, reason: 'PAYOUT_HOLD', reference: 'job-uuid', note: null, createdAt: '2026-12-12T10:00:00.000Z' },
+    ],
   },
   DSB_STATUS_4E5F: {
     batchId: '0c4b8e06-13d9-4b34-bd10-2da6a38db11d',
@@ -605,6 +697,23 @@ const COMMAND_RESPONSE_EXAMPLES: Record<string, Record<string, unknown>> = {
       rejected: 0,
       error: null,
     },
+  },
+  ADM_LDGREC_7S8T: {
+    toDate: '2026-12-12',
+    currency: 'RWF',
+    collection: { kitovuAvailable: 55, ledgerTotal: 55, difference: 0, error: null },
+    disbursement: { kitovuAvailable: 1424, ledgerTotal: 1424, inFlightPayouts: 0, expected: 1424, difference: 0, error: null },
+    openTransfers: [],
+    accounts: [
+      { ownerKey: 'PLATFORM', wallet: 'COLLECTION', balance: 55 },
+      { ownerKey: 'PLATFORM', wallet: 'DISBURSEMENT', balance: 1424 },
+    ],
+  },
+  ADM_SETFEE_2W3X: {
+    provider: 'kitovupay',
+    payoutFee: 400,
+    collectionFeeBps: 300,
+    message: 'KitovuPay fees updated',
   },
 };
 

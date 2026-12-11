@@ -17,6 +17,8 @@ import {
   WEBHOOK_QUEUE,
 } from '../queue/queue.module';
 import { jobNameFields } from '../disbursement/job-names';
+import { FundingService } from '../ledger/funding.service';
+import { LedgerService } from '../ledger/ledger.service';
 
 type CallbackPayload = {
   externalId?: string;
@@ -65,6 +67,8 @@ export class WebhookService {
     private readonly prisma: PrismaService,
     @InjectQueue(WEBHOOK_QUEUE) private readonly webhookQueue: Queue,
     private readonly nameMismatchRetry: NameMismatchRetryService,
+    private readonly ledger: LedgerService,
+    private readonly funding: FundingService,
   ) {}
 
   async handleMtnCallback(payload: CallbackPayload) {
@@ -519,6 +523,11 @@ export class WebhookService {
       return { dispatched: false, reason: 'batch not found' };
     }
 
+    // Return the ledger hold of every failed KitovuPay payout (idempotent per job).
+    if (batch.jobs.some((job) => job.status === JobStatus.FAILED)) {
+      await this.ledger.refundFailedPayouts(batch.id);
+    }
+
     const allTerminal = batch.jobs.every(
       (job) => job.status === JobStatus.SUCCESS || job.status === JobStatus.FAILED,
     );
@@ -526,9 +535,11 @@ export class WebhookService {
       return { dispatched: false, reason: 'jobs still processing' };
     }
 
-    const computedStatus = batch.jobs.some((job) => job.status === JobStatus.FAILED)
-      ? BatchStatus.PARTIALLY_FAILED
-      : BatchStatus.COMPLETED;
+    const computedStatus = batch.status === BatchStatus.FUNDING_FAILED
+      ? BatchStatus.FUNDING_FAILED
+      : batch.jobs.some((job) => job.status === JobStatus.FAILED)
+        ? BatchStatus.PARTIALLY_FAILED
+        : BatchStatus.COMPLETED;
 
     if (batch.status !== computedStatus) {
       await this.prisma.disbursementBatch.update({
@@ -561,10 +572,24 @@ export class WebhookService {
       isWithdraw: batch.isWithdraw,
       status: computedStatus,
       totalAmount: batch.totalAmount,
+      providerFee: batch.providerFee,
+      totalChargedToTenant: batch.totalCharged,
+      payoutFeeBearer: batch.payoutFeeBearer,
+      ...(batch.autoCollect
+        ? {
+            autoCollect: true,
+            fundingCollectionId: batch.fundingCollectionId,
+            fundingAmount: batch.fundingAmount,
+            fundingFee: batch.fundingFee,
+            collectionFeeBearer: batch.collectionFeeBearer,
+          }
+        : {}),
       jobs: batch.jobs.map((job) => ({
         jobId: job.id,
         phone: job.phone,
+        requestedAmount: job.requestedAmount ?? job.amount,
         amount: job.amount,
+        providerFee: job.providerFee,
         type: job.jobType,
         status: job.status,
         mtnRef: job.mtnRef,
@@ -618,6 +643,16 @@ export class WebhookService {
       collection.status !== CollectionStatus.FAILED
     ) {
       return { dispatched: false, reason: 'collection still processing' };
+    }
+
+    // Ledger credit and, for an autoCollect funding collection, the next batch step.
+    const funding = await this.funding.onCollectionSettled(collection.id);
+    if (funding.dispatchBatchId) {
+      await this.dispatchBatchWebhook(funding.dispatchBatchId);
+    }
+    if (funding.isFundingCollection) {
+      // The tenant follows the batch (batch.completed webhook), not this collection.
+      return { dispatched: false, reason: 'funding collection reported through its batch' };
     }
 
     const existingLog = await this.prisma.webhookLog.findFirst({

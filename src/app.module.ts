@@ -6,6 +6,8 @@ import { AdminModule } from './admin/admin.module';
 import { CollectionModule } from './collection/collection.module';
 import { DisbursementModule } from './disbursement/disbursement.module';
 import { HealthModule } from './health/health.module';
+import { LedgerApiModule } from './ledger/ledger-api.module';
+import { LedgerModule } from './ledger/ledger.module';
 import { MasterModule } from './master/master.module';
 import { PaymentProviderModule } from './payment/payment-provider.module';
 import { PrismaModule } from './prisma/prisma.module';
@@ -39,6 +41,8 @@ import { WebhookModule } from './webhook/webhook.module';
     CollectionModule,
     DisbursementModule,
     WebhookModule,
+    LedgerModule,
+    LedgerApiModule,
     HealthModule,
     MasterModule,
   ],

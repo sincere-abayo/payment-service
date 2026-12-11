@@ -13,8 +13,10 @@ import { buildCustomerRef } from '../payment/xentry-pay/customer-ref';
 import {
   DISBURSEMENT_QUEUE,
   JOB_CHECK_PAYOUT_STATUS,
+  JOB_FUND_BATCH,
   JOB_PROCESS_TRANSFER,
 } from '../queue/queue.module';
+import { FundBatchJob, FundingService } from '../ledger/funding.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { WebhookService } from '../webhook/webhook.service';
 import { NameMismatchRetryService } from './name-mismatch-retry.service';
@@ -46,11 +48,22 @@ export class DisbursementProcessor extends WorkerHost {
     private readonly webhookService: WebhookService,
     @InjectQueue(DISBURSEMENT_QUEUE) private readonly disbursementQueue: Queue,
     private readonly nameMismatchRetry: NameMismatchRetryService,
+    private readonly funding: FundingService,
   ) {
     super();
   }
 
-  async process(job: Job<DisbursementQueueJob | CheckPayoutStatusQueueJob>): Promise<void> {
+  async process(job: Job<DisbursementQueueJob | CheckPayoutStatusQueueJob | FundBatchJob>): Promise<void> {
+    if (job.name === JOB_FUND_BATCH) {
+      // autoCollect: the funding collection succeeded; move it to the
+      // disbursement wallet, hold the payouts and queue them.
+      const outcome = await this.funding.fundBatch((job as Job<FundBatchJob>).data.batchId);
+      if (outcome.dispatchBatchId) {
+        await this.webhookService.dispatchBatchWebhook(outcome.dispatchBatchId);
+      }
+      return;
+    }
+
     if (job.name === JOB_PROCESS_TRANSFER) {
       await this.handleTransfer((job as Job<DisbursementQueueJob>).data);
       return;

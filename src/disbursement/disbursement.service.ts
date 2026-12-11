@@ -6,11 +6,26 @@ import {
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { BatchStatus, JobType, JobStatus } from '@prisma/client';
 import {
+  BatchStatus,
+  CollectionFeeBearer,
+  CollectionStatus,
+  JobType,
+  JobStatus,
+  PaymentProvider as PrismaPaymentProvider,
+  PayoutFeeBearer,
+  Prisma,
+  WalletTransferStatus,
+} from '@prisma/client';
+import {
+  COLLECTION_QUEUE,
   DISBURSEMENT_QUEUE,
+  JOB_PROCESS_COLLECTION,
   JOB_PROCESS_TRANSFER,
 } from '../queue/queue.module';
+import { FundingService } from '../ledger/funding.service';
+import { fundingQuote, KitovuFees, payoutLine, PayoutLine } from '../ledger/fees';
+import { LedgerService, PLATFORM_OWNER } from '../ledger/ledger.service';
 import { PaymentProviderService } from '../payment/payment-provider.service';
 import { PaymentProviderName } from '../payment/payment-provider.types';
 import { toPrismaPaymentProvider } from '../payment/payment-provider.mapper';
@@ -41,6 +56,26 @@ type InitiateDisbursementPayload = {
   /** No longer used; ignored. */
   chargeReceiverName?: string;
   recipients?: RecipientInput[];
+  /** KitovuPay: true = collect from fundingPhone first, then pay out. Default false = pay from the tenant balance. */
+  autoCollect?: boolean;
+  fundingPhone?: string;
+  /** Name shown on the funding collection; defaults to userPseudoId. */
+  fundingName?: string;
+  /** Who pays the 400 RWF per-payout fee. Default RECIPIENT. */
+  payoutFeeBearer?: string;
+  /** autoCollect: who pays the collection fee. Default PAYER. */
+  collectionFeeBearer?: string;
+};
+
+type LedgerPlan = {
+  payoutFeeBearer: PayoutFeeBearer;
+  fees: KitovuFees;
+  lines: Array<PayoutLine & { recipient: RecipientInput }>;
+  /** Debited from the tenant DISBURSEMENT account. */
+  tenantNeed: number;
+  /** Debited from the platform DISBURSEMENT account (PLATFORM bearer). */
+  platformNeed: number;
+  totalProviderFee: number;
 };
 
 type InitiateWithdrawPayload = {
@@ -53,6 +88,8 @@ type InitiateWithdrawPayload = {
   name?: string;
   /** Xentry telecom ID; resolved from the phone prefix when omitted (63510 MTN, 63514 Airtel). */
   telecomProviderId?: string;
+  /** KitovuPay: who pays the 400 RWF payout fee. Default RECIPIENT. */
+  payoutFeeBearer?: string;
 };
 
 @Injectable()
@@ -61,6 +98,9 @@ export class DisbursementService {
     private readonly prisma: PrismaService,
     private readonly paymentProviders: PaymentProviderService,
     @InjectQueue(DISBURSEMENT_QUEUE) private readonly disbursementQueue: Queue,
+    @InjectQueue(COLLECTION_QUEUE) private readonly collectionQueue: Queue,
+    private readonly ledger: LedgerService,
+    private readonly funding: FundingService,
   ) {}
 
   async initiateBatch(tenantId: string | undefined, payload: InitiateDisbursementPayload) {
@@ -123,6 +163,15 @@ export class DisbursementService {
       'disbursement',
       tenantId,
     );
+
+    // KitovuPay payouts are funded from the tenant's ledger balance or an
+    // autoCollect funding collection; other providers keep the old behaviour.
+    if (providerName === PaymentProviderName.KITOVUPAY) {
+      return this.initiateLedgerBatch(tenantId, idempotencyKey, userPseudoId, totalAmount, recipients, payload);
+    }
+    if (payload.autoCollect === true) {
+      throw new BadRequestException('autoCollect is only available when disbursements are routed to KitovuPay');
+    }
 
     // Xentry validates wallet account names during payout initiation. Reject a
     // nameless request before it creates queued jobs that Xentry would reject.
@@ -227,6 +276,331 @@ export class DisbursementService {
     };
   }
 
+  /**
+   * DSB_QUOTE: what a DSB_INIT with the same body would cost, without creating
+   * anything. Works for both autoCollect modes.
+   */
+  async quoteBatch(tenantId: string | undefined, payload: InitiateDisbursementPayload) {
+    if (!tenantId) {
+      throw new BadRequestException('Tenant context could not be resolved');
+    }
+    const totalAmount = this.requirePositiveInteger(payload.totalAmount, 'totalAmount');
+    const recipients = this.requireRecipients(payload.recipients);
+    const recipientTotal = recipients.reduce((sum, recipient) => sum + recipient.amount, 0);
+    if (recipientTotal !== totalAmount) {
+      throw new BadRequestException(
+        `totalAmount (${totalAmount}) must equal sum of recipient amounts (${recipientTotal})`,
+      );
+    }
+    const autoCollect = this.parseAutoCollect(payload.autoCollect);
+    const plan = await this.buildLedgerPlan(recipients, payload.payoutFeeBearer);
+    const collectionFeeBearer = this.parseCollectionFeeBearer(payload.collectionFeeBearer);
+    const balances = await this.ledger.balances(tenantId);
+    const breakdown = this.breakdown(plan, totalAmount, autoCollect ? collectionFeeBearer : null);
+
+    let fromBalance: Record<string, unknown> | undefined;
+    if (!autoCollect) {
+      const shortfall = Math.max(plan.tenantNeed - balances.disbursement, 0);
+      fromBalance = {
+        disbursementBalance: balances.disbursement,
+        collectionBalance: balances.collection,
+        autoMovedFromCollection: shortfall,
+        enoughBalance: balances.disbursement + balances.collection >= plan.tenantNeed,
+      };
+    }
+    return { provider: PaymentProviderName.KITOVUPAY, autoCollect, ...breakdown, ...(fromBalance ? { fromBalance } : {}) };
+  }
+
+  private async initiateLedgerBatch(
+    tenantId: string,
+    idempotencyKey: string,
+    userPseudoId: string,
+    totalAmount: number,
+    recipients: RecipientInput[],
+    payload: InitiateDisbursementPayload,
+  ) {
+    const autoCollect = this.parseAutoCollect(payload.autoCollect);
+    const plan = await this.buildLedgerPlan(recipients, payload.payoutFeeBearer);
+    await this.assertPlatformCanCoverPayoutFees(plan);
+
+    if (autoCollect) {
+      return this.initiateAutoCollectBatch(tenantId, idempotencyKey, userPseudoId, totalAmount, plan, payload);
+    }
+
+    await this.ensureDisbursementFunds(tenantId, plan.tenantNeed, `shortfall:${tenantId}:${idempotencyKey}`);
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const batch = await tx.disbursementBatch.create({
+        data: {
+          tenantId,
+          idempotencyKey,
+          provider: PrismaPaymentProvider.KITOVUPAY,
+          userPseudoId,
+          senderPhone: null,
+          totalAmount,
+          totalCharges: 0,
+          chargeReceiver: null,
+          providerFee: plan.totalProviderFee,
+          totalCharged: plan.tenantNeed,
+          payoutFeeBearer: plan.payoutFeeBearer,
+          status: BatchStatus.PENDING,
+        },
+      });
+      await this.createLedgerJobs(tx, batch.id, plan);
+      return batch;
+    });
+    try {
+      await this.funding.holdAndActivate(created.id, tenantId, BatchStatus.PENDING);
+    } catch (error) {
+      // A concurrent request spent the balance between the check and the hold.
+      // Nothing was held or sent: drop the batch so the same idempotencyKey can be retried.
+      await this.prisma.$transaction([
+        this.prisma.disbursementJob.deleteMany({ where: { batchId: created.id } }),
+        this.prisma.disbursementBatch.delete({ where: { id: created.id } }),
+      ]);
+      throw error;
+    }
+    const jobCount = await this.funding.enqueuePayouts(created.id);
+
+    return {
+      batchId: created.id,
+      status: BatchStatus.PROCESSING,
+      provider: PaymentProviderName.KITOVUPAY,
+      jobCount,
+      autoCollect: false,
+      ...this.breakdown(plan, totalAmount, null),
+      balances: await this.ledger.balances(tenantId),
+      message: `Batch accepted. ${jobCount} payouts queued, ${plan.tenantNeed} RWF held from your disbursement balance.`,
+    };
+  }
+
+  private async initiateAutoCollectBatch(
+    tenantId: string,
+    idempotencyKey: string,
+    userPseudoId: string,
+    totalAmount: number,
+    plan: LedgerPlan,
+    payload: InitiateDisbursementPayload,
+  ) {
+    const fundingPhone = this.normalizePhone(this.requireString(payload.fundingPhone, 'fundingPhone'));
+    if (!/^07[2389]\d{7}$/.test(fundingPhone)) {
+      throw new BadRequestException('fundingPhone must be a Rwandan MTN or Airtel mobile-money number');
+    }
+    const fundingName = payload.fundingName === undefined
+      ? undefined
+      : this.requireBoundedString(payload.fundingName, 'fundingName', 120);
+    const collectionFeeBearer = this.parseCollectionFeeBearer(payload.collectionFeeBearer);
+    const quote = fundingQuote(plan.tenantNeed, collectionFeeBearer, plan.fees.collectionFeeBps);
+    if (quote.payerPays < 100) {
+      throw new BadRequestException('The funding collection must be at least 100 RWF');
+    }
+    if (quote.platformCollectionSubsidy > 0) {
+      const platform = await this.ledger.balances(PLATFORM_OWNER);
+      if (platform.collection < quote.platformCollectionSubsidy) {
+        throw new BadRequestException(
+          `collectionFeeBearer PLATFORM is not available right now: the platform collection balance (${platform.collection} RWF) cannot cover the ${quote.platformCollectionSubsidy} RWF fee. Use PAYER.`,
+        );
+      }
+    }
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const collection = await tx.collection.create({
+        data: {
+          tenantId,
+          idempotencyKey: `batch-funding:${idempotencyKey}`,
+          provider: PrismaPaymentProvider.KITOVUPAY,
+          userPseudoId,
+          phone: fundingPhone,
+          amount: quote.payerPays,
+          status: CollectionStatus.QUEUED,
+        },
+      });
+      const batch = await tx.disbursementBatch.create({
+        data: {
+          tenantId,
+          idempotencyKey,
+          provider: PrismaPaymentProvider.KITOVUPAY,
+          userPseudoId,
+          senderPhone: fundingPhone,
+          totalAmount,
+          totalCharges: 0,
+          chargeReceiver: null,
+          providerFee: plan.totalProviderFee,
+          totalCharged: plan.tenantNeed,
+          payoutFeeBearer: plan.payoutFeeBearer,
+          collectionFeeBearer,
+          autoCollect: true,
+          fundingCollectionId: collection.id,
+          fundingAmount: quote.payerPays,
+          fundingFee: quote.collectionFee,
+          status: BatchStatus.AWAITING_FUNDING,
+        },
+      });
+      await this.createLedgerJobs(tx, batch.id, plan);
+      return { batch, collection };
+    });
+
+    await this.collectionQueue.add(
+      JOB_PROCESS_COLLECTION,
+      {
+        collectionId: created.collection.id,
+        tenantId,
+        provider: PaymentProviderName.KITOVUPAY,
+        phone: fundingPhone,
+        amount: quote.payerPays,
+        customerName: fundingName || userPseudoId,
+      },
+      { attempts: 3, backoff: { type: 'exponential', delay: 2000 }, removeOnComplete: { count: 100 }, removeOnFail: { count: 50 } },
+    );
+
+    return {
+      batchId: created.batch.id,
+      status: BatchStatus.AWAITING_FUNDING,
+      provider: PaymentProviderName.KITOVUPAY,
+      jobCount: plan.lines.length,
+      autoCollect: true,
+      fundingCollectionId: created.collection.id,
+      ...this.breakdown(plan, totalAmount, collectionFeeBearer),
+      message: `Batch accepted. ${fundingPhone} will be asked to approve ${quote.payerPays} RWF; the ${plan.lines.length} payouts start automatically once it is paid.`,
+    };
+  }
+
+  private async createLedgerJobs(tx: Prisma.TransactionClient, batchId: string, plan: LedgerPlan) {
+    for (const line of plan.lines) {
+      await tx.disbursementJob.create({
+        data: {
+          batchId,
+          phone: line.recipient.phone,
+          requestedAmount: line.requestedAmount,
+          amount: line.amount,
+          jobType: JobType.PAYOUT,
+          providerFee: line.providerFee,
+          totalCharged: line.tenantCharge,
+          status: JobStatus.QUEUED,
+          ...(line.recipient.name ? { recipientName: line.recipient.name } : {}),
+          ...(line.recipient.telecomProviderId ? { telecomProviderId: line.recipient.telecomProviderId } : {}),
+        },
+      });
+    }
+  }
+
+  private async buildLedgerPlan(recipients: RecipientInput[], bearerInput: unknown): Promise<LedgerPlan> {
+    const payoutFeeBearer = this.parsePayoutFeeBearer(bearerInput);
+    const fees = await this.ledger.getKitovuFees();
+    const lines = recipients.map((recipient, index) => {
+      if (payoutFeeBearer === PayoutFeeBearer.RECIPIENT && recipient.amount <= fees.payoutFee) {
+        throw new BadRequestException(
+          `recipients[${index}].amount must be more than the ${fees.payoutFee} RWF payout fee, which is deducted from it (payoutFeeBearer RECIPIENT)`,
+        );
+      }
+      return { ...payoutLine(recipient.amount, payoutFeeBearer, fees.payoutFee), recipient };
+    });
+    return {
+      payoutFeeBearer,
+      fees,
+      lines,
+      tenantNeed: lines.reduce((sum, line) => sum + line.tenantCharge, 0),
+      platformNeed: lines.reduce((sum, line) => sum + line.platformCharge, 0),
+      totalProviderFee: lines.reduce((sum, line) => sum + line.providerFee, 0),
+    };
+  }
+
+  private breakdown(plan: LedgerPlan, totalAmount: number, collectionFeeBearer: CollectionFeeBearer | null) {
+    const funding = collectionFeeBearer
+      ? fundingQuote(plan.tenantNeed, collectionFeeBearer, plan.fees.collectionFeeBps)
+      : null;
+    return {
+      payoutFeeBearer: plan.payoutFeeBearer,
+      payoutFeePerRecipient: plan.fees.payoutFee,
+      totalAmount,
+      totalPayoutFees: plan.totalProviderFee,
+      recipientsReceive: plan.lines.reduce((sum, line) => sum + line.amount, 0),
+      tenantDisbursementDebit: plan.tenantNeed,
+      platformPaysPayoutFees: plan.platformNeed,
+      ...(funding
+        ? {
+            funding: {
+              collectionFeeBearer,
+              collectionFeePercent: plan.fees.collectionFeeBps / 100,
+              payerPays: funding.payerPays,
+              collectionFee: funding.collectionFee,
+              platformPaysCollectionFee: funding.platformCollectionSubsidy,
+            },
+          }
+        : {}),
+      recipients: plan.lines.map((line) => ({
+        phone: line.recipient.phone,
+        requestedAmount: line.requestedAmount,
+        payoutFee: line.providerFee,
+        receives: line.amount,
+      })),
+    };
+  }
+
+  /**
+   * Makes sure the tenant's DISBURSEMENT account holds `need`. A shortfall is
+   * moved automatically from the tenant's own COLLECTION balance with a real
+   * KitovuPay wallet transfer.
+   */
+  private async ensureDisbursementFunds(tenantId: string, need: number, reference: string) {
+    const balances = await this.ledger.balances(tenantId);
+    if (balances.disbursement >= need) return;
+    const shortfall = need - balances.disbursement;
+    if (balances.collection < shortfall) {
+      throw new BadRequestException(
+        `Insufficient balance: this payout needs ${need} RWF; you have ${balances.disbursement} RWF in disbursement and ${balances.collection} RWF in collection. Top up, or use autoCollect with a fundingPhone.`,
+      );
+    }
+    const transfer = await this.ledger.walletTransfer({
+      ownerKey: tenantId,
+      amount: shortfall,
+      reference,
+      narration: `Payout shortfall for tenant ${tenantId}`,
+    });
+    if (transfer.status === WalletTransferStatus.FAILED) {
+      throw new BadRequestException(`Could not move ${shortfall} RWF from collection to disbursement: ${transfer.error}`);
+    }
+    if (transfer.status !== WalletTransferStatus.COMPLETED) {
+      throw new ConflictException(
+        `Moving ${shortfall} RWF from collection to disbursement has an unknown outcome; support must confirm it before this payout can run. Reference transfer ${transfer.transferId}.`,
+      );
+    }
+  }
+
+  private async assertPlatformCanCoverPayoutFees(plan: LedgerPlan) {
+    if (plan.platformNeed === 0) return;
+    const platform = await this.ledger.balances(PLATFORM_OWNER);
+    if (platform.disbursement < plan.platformNeed) {
+      throw new BadRequestException(
+        `payoutFeeBearer PLATFORM is not available right now: the platform disbursement balance (${platform.disbursement} RWF) cannot cover ${plan.platformNeed} RWF of fees. Use RECIPIENT or SENDER.`,
+      );
+    }
+  }
+
+  private parseAutoCollect(value: unknown): boolean {
+    if (value === undefined || value === null) return false;
+    if (typeof value !== 'boolean') throw new BadRequestException('autoCollect must be true or false');
+    return value;
+  }
+
+  private parsePayoutFeeBearer(value: unknown): PayoutFeeBearer {
+    if (value === undefined || value === null || value === '') return PayoutFeeBearer.RECIPIENT;
+    const normalized = typeof value === 'string' ? value.trim().toUpperCase() : value;
+    if (!Object.values(PayoutFeeBearer).includes(normalized as PayoutFeeBearer)) {
+      throw new BadRequestException('payoutFeeBearer must be RECIPIENT, SENDER or PLATFORM');
+    }
+    return normalized as PayoutFeeBearer;
+  }
+
+  private parseCollectionFeeBearer(value: unknown): CollectionFeeBearer {
+    if (value === undefined || value === null || value === '') return CollectionFeeBearer.PAYER;
+    const normalized = typeof value === 'string' ? value.trim().toUpperCase() : value;
+    if (!Object.values(CollectionFeeBearer).includes(normalized as CollectionFeeBearer)) {
+      throw new BadRequestException('collectionFeeBearer must be PAYER or PLATFORM');
+    }
+    return normalized as CollectionFeeBearer;
+  }
+
   async getBatchStatus(tenantId: string | undefined, payload: { batchId?: string }) {
     if (!tenantId) {
       throw new BadRequestException('Tenant context could not be resolved');
@@ -240,6 +614,7 @@ export class DisbursementService {
         jobs: {
           orderBy: { createdAt: 'asc' },
         },
+        fundingCollection: { select: { phone: true, status: true, failReason: true } },
       },
     });
 
@@ -255,11 +630,29 @@ export class DisbursementService {
       totalAmount: batch.totalAmount,
       providerFee: batch.providerFee,
       totalChargedToTenant: batch.totalCharged,
+      payoutFeeBearer: batch.payoutFeeBearer,
+      ...(batch.autoCollect
+        ? {
+            autoCollect: true,
+            funding: {
+              collectionId: batch.fundingCollectionId,
+              phone: batch.fundingCollection?.phone ?? null,
+              status: batch.fundingCollection?.status ?? null,
+              payerPays: batch.fundingAmount,
+              collectionFee: batch.fundingFee,
+              collectionFeeBearer: batch.collectionFeeBearer,
+              failReason: batch.fundingCollection?.failReason ?? null,
+            },
+          }
+        : {}),
       userPseudoId: batch.userPseudoId,
       jobs: batch.jobs.map((job) => ({
         jobId: job.id,
         phone: job.phone,
+        requestedAmount: job.requestedAmount ?? job.amount,
         amount: job.amount,
+        providerFee: job.providerFee,
+        totalCharged: job.totalCharged,
         type: job.jobType,
         status: job.status,
         mtnRef: job.mtnRef,
@@ -316,6 +709,7 @@ export class DisbursementService {
             id: true,
             phone: true,
             amount: true,
+            requestedAmount: true,
             recipientName: true,
             telecomProviderId: true,
             jobType: true,
@@ -336,7 +730,7 @@ export class DisbursementService {
         !existingJob ||
         existingJob.jobType !== JobType.PAYOUT ||
         existingJob.phone !== phone ||
-        existingJob.amount !== amount ||
+        (existingJob.requestedAmount ?? existingJob.amount) !== amount ||
         (existingJob.recipientName ?? undefined) !== name ||
         (existingJob.telecomProviderId ?? undefined) !== telecomProviderId
       ) {
@@ -352,7 +746,7 @@ export class DisbursementService {
         requestedAmount: existing.totalAmount,
         providerFee: existing.providerFee,
         totalChargedToTenant: existing.totalCharged,
-        amountToRecipient: existing.totalAmount,
+        amountToRecipient: existingJob.amount,
         message: `Idempotent replay: returning existing withdraw ${existing.id}.`,
       };
     }
@@ -363,6 +757,14 @@ export class DisbursementService {
       throw new BadRequestException(
         `name is required for Xentry withdrawals and must match the recipient's registered wallet account name`,
       );
+    }
+    if (providerName === PaymentProviderName.KITOVUPAY) {
+      return this.initiateLedgerWithdraw(tenantId, idempotencyKey, userPseudoId, {
+        phone,
+        amount,
+        ...(name ? { name } : {}),
+        ...(telecomProviderId ? { telecomProviderId } : {}),
+      }, payload.payoutFeeBearer);
     }
     // The wallet network is derived from the MSISDN prefix (078/079 → MTN,
     // 072/073 → Airtel) when the tenant does not send telecomProviderId.
@@ -432,6 +834,71 @@ export class DisbursementService {
       message: providerName === PaymentProviderName.XENTRY
         ? 'Withdrawal accepted. Xentry will keep it pending until the authorized business user confirms the OTP.'
         : 'Withdrawal accepted and queued for processing.',
+    };
+  }
+
+  /** KitovuPay withdrawal: one payout held from the tenant's DISBURSEMENT balance. */
+  private async initiateLedgerWithdraw(
+    tenantId: string,
+    idempotencyKey: string,
+    userPseudoId: string,
+    recipient: RecipientInput,
+    bearerInput: unknown,
+  ) {
+    const plan = await this.buildLedgerPlan([recipient], bearerInput);
+    await this.assertPlatformCanCoverPayoutFees(plan);
+    await this.ensureDisbursementFunds(tenantId, plan.tenantNeed, `shortfall:${tenantId}:${idempotencyKey}`);
+    const line = plan.lines[0];
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const batch = await tx.disbursementBatch.create({
+        data: {
+          tenantId,
+          idempotencyKey,
+          provider: PrismaPaymentProvider.KITOVUPAY,
+          userPseudoId,
+          senderPhone: null,
+          totalAmount: recipient.amount,
+          totalCharges: 0,
+          chargeReceiver: null,
+          providerFee: plan.totalProviderFee,
+          totalCharged: plan.tenantNeed,
+          payoutFeeBearer: plan.payoutFeeBearer,
+          status: BatchStatus.PENDING,
+          isWithdraw: true,
+        },
+      });
+      await this.createLedgerJobs(tx, batch.id, plan);
+      return batch;
+    });
+    try {
+      await this.funding.holdAndActivate(created.id, tenantId, BatchStatus.PENDING);
+    } catch (error) {
+      await this.prisma.$transaction([
+        this.prisma.disbursementJob.deleteMany({ where: { batchId: created.id } }),
+        this.prisma.disbursementBatch.delete({ where: { id: created.id } }),
+      ]);
+      throw error;
+    }
+    await this.funding.enqueuePayouts(created.id);
+    const job = await this.prisma.disbursementJob.findFirstOrThrow({ where: { batchId: created.id }, select: { id: true } });
+
+    return {
+      batchId: created.id,
+      status: BatchStatus.PROCESSING,
+      provider: PaymentProviderName.KITOVUPAY,
+      jobId: job.id,
+      phone: recipient.phone,
+      amount: recipient.amount,
+      recipientName: recipient.name,
+      telecomProviderId: recipient.telecomProviderId,
+      requestedAmount: recipient.amount,
+      payoutFeeBearer: plan.payoutFeeBearer,
+      providerFee: line.providerFee,
+      totalChargedToTenant: plan.tenantNeed,
+      amountToRecipient: line.amount,
+      balances: await this.ledger.balances(tenantId),
+      message: 'Withdrawal accepted and queued for processing.',
     };
   }
 

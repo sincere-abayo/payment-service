@@ -1031,6 +1031,9 @@ tenants live in the tenant guides listed at the top of this document.
 | `DSB_STATUS_4E5F` | TENANT | ✗   | ✓ (common header + body `apiKey`) | Get batch status by ID        |
 | `WDR_INIT_5E6F`   | TENANT | ✗   | ✓ (common header + body `apiKey`) | Initiate a single withdrawal  |
 | `WDR_STATUS_7G8H` | TENANT | ✗   | ✓ (common header + body `apiKey`) | Withdrawal status (by `batchId`) |
+| `DSB_QUOTE_6H7J`  | TENANT | ✗   | ✓ (common header + body `apiKey`) | Preview fees / funding amount (creates nothing) |
+| `LDG_BAL_1K2L`    | TENANT | ✗   | ✓ (common header + body `apiKey`) | Tenant ledger balances (collection, disbursement) |
+| `LDG_HIST_3M4N`   | TENANT | ✗   | ✓ (common header + body `apiKey`) | Tenant ledger entries (optional `wallet`, `limit`, `before`) |
 
 #### `DSB_INIT_3C4D` — Main payment command
 
@@ -1056,6 +1059,19 @@ tenants live in the tenant guides listed at the top of this document.
 // - recipients[].telecomProviderId is optional; derived from the prefix
 //   (078/079 -> 63510 MTN, 072/073 -> 63514 Airtel)
 // - fails fast if the routed provider (ADM_SETRTE_5I7K) has no credentials configured
+//
+// KitovuPay only (see "Tenant ledger & funded payouts" below):
+// - autoCollect (bool, default false)
+//     false: paid from the tenant's DISBURSEMENT ledger balance; a shortfall is moved
+//            automatically from the tenant's COLLECTION balance (real wallet transfer).
+//            Not enough in both → 400 "Insufficient balance: …", nothing is created.
+//     true:  fundingPhone (required) is asked to pay; payouts start once it is paid.
+//            Batch status AWAITING_FUNDING → PROCESSING (or FUNDING_FAILED).
+// - payoutFeeBearer: RECIPIENT (default; 400 deducted from each amount, amount must be > 400)
+//                    | SENDER (tenant pays amount + 400) | PLATFORM (platform pays the 400)
+// - collectionFeeBearer (autoCollect only): PAYER (default; payer pays amount + 3%, grossed up)
+//                    | PLATFORM (payer pays the amount; platform tops up the 3%)
+// - fundingName (optional): payer name for the funding collection
 
 // Response
 {
@@ -1066,6 +1082,13 @@ tenants live in the tenant guides listed at the top of this document.
   "message": "Batch accepted. 2 payouts queued."
 }
 ```
+
+#### `DSB_QUOTE_6H7J` — Price a batch first
+
+Same body as `DSB_INIT_3C4D` (no `idempotencyKey`/`userPseudoId` needed). Returns the
+fee breakdown, what each recipient receives and, for `autoCollect: true`, what the
+funding phone pays. For `autoCollect: false` it also returns the tenant's balances and
+how much would be moved from collection to disbursement. KitovuPay fees only.
 
 #### `WDR_INIT_5E6F` — Single withdrawal
 
@@ -1089,6 +1112,62 @@ Body: `apiKey`, `phone`, optional `telecomProviderId`. Returns
 `{ phone, network, accountName, verified: true }`. Requires KitovuPay to be
 configured (independent of routing). 400 for unsupported numbers / unknown wallets,
 502 when KitovuPay is unavailable.
+
+---
+
+### Tenant ledger & funded payouts (KitovuPay)
+
+KitovuPay has one collection wallet and one disbursement wallet for the whole
+platform. The ledger (`ledger_accounts`, `ledger_entries`) splits them into accounts
+per owner (`ownerKey` = tenant ID or `PLATFORM`) and per wallet (`COLLECTION`,
+`DISBURSEMENT`). Entries are append-only and idempotent on
+`(account, reason, reference)`.
+
+**Invariant:** for each wallet, the sum of all accounts equals the KitovuPay
+balance (disbursement: plus payouts still in flight). `ADM_LDGREC_7S8T` shows the
+difference.
+
+| Event | Ledger effect |
+|---|---|
+| KitovuPay collection SUCCESS (any `COL_INIT_8A9B` or funding collection) | tenant COLLECTION + (gross − ceil(gross × 3%)) |
+| autoCollect with `collectionFeeBearer: PLATFORM` | PLATFORM COLLECTION − fee, tenant COLLECTION + fee |
+| Wallet transfer collection → disbursement | owner COLLECTION − amount (before the call); owner DISBURSEMENT + amount on success; reversed on a 4xx; UNKNOWN on timeout/5xx |
+| Payout queued | tenant DISBURSEMENT − `totalCharged` (`PAYOUT_HOLD`); PLATFORM DISBURSEMENT − 400 when `payoutFeeBearer: PLATFORM` |
+| Payout FAILED | hold refunded (`PAYOUT_REFUND`) |
+| `ADM_WLTXFR_7K2M` | a PLATFORM transfer (needs PLATFORM COLLECTION balance) |
+
+Per payout (fee 400): `amount` = what is sent to KitovuPay = what the recipient
+receives; `requestedAmount` = what the tenant asked; `providerFee` = 400;
+`totalCharged` = tenant DISBURSEMENT debit. KitovuPay debits amount + 400 from the
+wallet, so RECIPIENT sends `requested − 400` and charges `requested`.
+
+Collection gross-up (PAYER): smallest `gross` with `gross − ceil(gross × bps / 10000) ≥ need`.
+Example: 500 000 needed → payer pays 515 464 (fee 15 464), not 515 000 (which would
+leave 499 550).
+
+**autoCollect flow:** DSB_INIT creates a `Collection` (idempotencyKey
+`batch-funding:<key>`) linked by `disbursement_batches.fundingCollectionId`, the batch
+(`AWAITING_FUNDING`) and its jobs (`QUEUED`, not enqueued). When the collection
+settles, `WebhookService.dispatchCollectionWebhook` → `FundingService.onCollectionSettled`:
+SUCCESS → credit + queue `fund-batch`; FAILED → batch `FUNDING_FAILED`, jobs FAILED,
+`batch.completed` webhook. The `fund-batch` job transfers `totalCharged` (reference
+`batch:<id>`), holds every job and queues the payouts. An unknown transfer outcome →
+`FUNDING_ON_HOLD` until `ADM_LDGXFR_9V1W` resolves it. Funding collections do not send
+a `collection.completed` webhook; the tenant follows the batch.
+
+Admin commands:
+
+| Code | Purpose |
+|---|---|
+| `ADM_LDGBAL_5R6S` | `{ ownerKey }` (tenant ID or `PLATFORM`) → balances + recent entries |
+| `ADM_LDGREC_7S8T` | Ledger vs KitovuPay balances, in-flight payouts, open transfers |
+| `ADM_LDGADJ_8T9U` | `{ ownerKey, wallet, amount (±), reason: OPENING_BALANCE\|ADJUSTMENT, reference, note }` — idempotent on `reference` |
+| `ADM_LDGXFR_9V1W` | `{ transferId, outcome: COMPLETED\|FAILED, note }` — resolve an UNKNOWN transfer (resumes or fails an on-hold batch) |
+| `ADM_SETFEE_2W3X` | `{ payoutFee?, collectionFeeBps? }` — empty body reads the current fees |
+
+**Go-live:** the ledger starts empty. Before tenants pay out on KitovuPay, post the
+current wallet balances with `ADM_LDGADJ_8T9U` (`OPENING_BALANCE`) to `PLATFORM` and/or
+to the tenants who own them, then check `ADM_LDGREC_7S8T` shows a difference of 0.
 
 ---
 
@@ -1144,6 +1223,11 @@ configured (independent of routing). 400 for unsupported numbers / unknown walle
 ```
 PENDING → PROCESSING → COMPLETED
                      → PARTIALLY_FAILED
+
+autoCollect (KitovuPay):
+AWAITING_FUNDING → PROCESSING → COMPLETED / PARTIALLY_FAILED
+                 → FUNDING_FAILED   (collection failed / transfer refused)
+                 → FUNDING_ON_HOLD  (transfer outcome unknown; ADM_LDGXFR_9V1W)
 ```
 
 ### Job status transitions

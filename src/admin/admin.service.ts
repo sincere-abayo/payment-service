@@ -3,14 +3,15 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { createHash, randomBytes } from 'crypto';
-import { Prisma, TenantStatus } from '@prisma/client';
+import { createHash, randomBytes, randomUUID } from 'crypto';
+import { Prisma, TenantStatus, WalletTransferStatus } from '@prisma/client';
+import { LedgerService, PLATFORM_OWNER } from '../ledger/ledger.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProviderRoutingService, ProviderRoutingCode } from '../payment/provider-routing.service';
 import { MtnPayConfigService, MtnSettingsInput, MtnSettingsView } from '../payment/mtn/mtn-config.service';
 import { XentryPayConfigService, XentrySettingsView } from '../payment/xentry-pay/xentry-pay-config.service';
 import { KitovuPayConfigService, KitovuPaySettings } from '../payment/kitovupay/kitovupay-config.service';
-import { KitovuPayHelper, KitovuPayHttpError } from '../payment/kitovupay/kitovupay.helper';
+import { KitovuPayHelper } from '../payment/kitovupay/kitovupay.helper';
 
 @Injectable()
 export class AdminService {
@@ -21,6 +22,7 @@ export class AdminService {
     private readonly mtnPayConfigService: MtnPayConfigService,
     private readonly kitovuPayConfigService: KitovuPayConfigService,
     private readonly kitovuPayHelper: KitovuPayHelper,
+    private readonly ledgerService: LedgerService,
   ) {}
 
   /** Guards against a double-submitted transfer: KitovuPay's wallet transfer
@@ -1012,43 +1014,39 @@ export class AdminService {
 
     const route = `${config.collectionWalletId} -> ${config.disbursementWalletId}`;
     try {
-      let response: {
-        success?: boolean;
+      // The admin transfer moves the PLATFORM's own money; tenant money moves
+      // automatically with payouts. The ledger refuses it if the platform's
+      // collection account does not hold `amount`.
+      const result = await this.ledgerService.walletTransfer({
+        ownerKey: PLATFORM_OWNER,
+        amount,
+        reference: `admin:${randomUUID()}`,
+        narration,
+      });
+      const response = (result.response ?? {}) as {
         message?: string;
-        error?: string;
-        details?: string;
         transactionId?: string;
-        status?: string;
-        data?: { transactionId?: string; status?: string };
+        data?: { transactionId?: string };
         from_wallet_balance_before?: unknown;
         from_wallet_balance_after?: unknown;
         to_wallet_balance_before?: unknown;
         to_wallet_balance_after?: unknown;
       };
-      try {
-        response = (await this.kitovuPayHelper.walletFundsTransfer({
-          from_wallet_id: config.collectionWalletId,
-          to_wallet_id: config.disbursementWalletId,
-          amount,
-          narration,
-        })) as typeof response;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        // 4xx = KitovuPay refused the transfer, nothing moved. Anything else
-        // (5xx, timeout, network) leaves the outcome unknown.
-        const definite = error instanceof KitovuPayHttpError && error.statusCode >= 400 && error.statusCode < 500;
+
+      if (result.status !== WalletTransferStatus.COMPLETED) {
+        const unknown = result.status !== WalletTransferStatus.FAILED;
         await this.logAction(adminId, {
-          action: definite ? 'KITOVUPAY_WALLET_TRANSFER_FAILED' : 'KITOVUPAY_WALLET_TRANSFER_UNKNOWN',
+          action: unknown ? 'KITOVUPAY_WALLET_TRANSFER_UNKNOWN' : 'KITOVUPAY_WALLET_TRANSFER_FAILED',
           targetType: 'KitovuPayWallet',
           targetId: config.collectionWalletId,
-          note: `amount=${amount}, route=${route}, error=${message}`.slice(0, 1000),
+          note: `amount=${amount}, route=${route}, transferId=${result.transferId}, error=${result.error}`.slice(0, 1000),
         });
-        if (definite) {
-          throw new BadRequestException(`KitovuPay wallet transfer rejected: ${message}`);
+        if (unknown) {
+          throw new BadRequestException(
+            `KitovuPay wallet transfer outcome is unknown (${result.error}). Check the wallet balances in the KitovuPay merchant portal, then resolve transfer ${result.transferId} with ADM_LDGXFR_9V1W.`,
+          );
         }
-        throw new BadRequestException(
-          `KitovuPay wallet transfer outcome is unknown (${message}). Check the wallet balances in the KitovuPay merchant portal before retrying.`,
-        );
+        throw new BadRequestException(`KitovuPay wallet transfer failed: ${result.error}`);
       }
 
       // KitovuPay's production response carries no transaction ID (only message,
@@ -1063,23 +1061,12 @@ export class AdminService {
         return null;
       };
       const transactionId = pickId(response) ?? pickId(response.data);
-      const status = (response.status ?? response.data?.status ?? (response.success ? 'completed' : 'failed')).toLowerCase();
-      if (response.success === false || status === 'failed') {
-        const reason = response.message || response.details || response.error || 'transfer failed';
-        await this.logAction(adminId, {
-          action: 'KITOVUPAY_WALLET_TRANSFER_FAILED',
-          targetType: 'KitovuPayWallet',
-          targetId: config.collectionWalletId,
-          note: `amount=${amount}, route=${route}, error=${reason}`.slice(0, 1000),
-        });
-        throw new BadRequestException(`KitovuPay wallet transfer failed: ${reason}`);
-      }
 
       await this.logAction(adminId, {
         action: 'KITOVUPAY_WALLET_TRANSFER',
         targetType: 'KitovuPayWallet',
         targetId: config.collectionWalletId,
-        note: `amount=${amount}, route=${route}, transactionId=${transactionId ?? '(none)'}, status=${status}, narration=${narration}, response=${JSON.stringify(response)}`.slice(0, 2000),
+        note: `amount=${amount}, route=${route}, transferId=${result.transferId}, transactionId=${transactionId ?? '(none)'}, narration=${narration}, response=${JSON.stringify(response)}`.slice(0, 2000),
       });
 
       return {
@@ -1088,8 +1075,9 @@ export class AdminService {
         toWalletId: config.disbursementWalletId,
         amount,
         narration,
+        transferId: result.transferId,
         transactionId,
-        status,
+        status: 'completed',
         message: response.message ?? 'Wallet transfer completed successfully',
         balances: {
           collection: {
@@ -1101,6 +1089,7 @@ export class AdminService {
             after: this.toAmount(response.to_wallet_balance_after),
           },
         },
+        platformLedger: await this.ledgerService.balances(PLATFORM_OWNER),
       };
     } finally {
       this.walletTransferInFlight = false;
