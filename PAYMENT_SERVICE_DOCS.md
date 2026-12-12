@@ -4,7 +4,7 @@
 
 > Implementation status (December 2026): Auth, admin tenant management, provider routing, collections, disbursements (recipients-only), withdrawals, wallet-name verification, provider callbacks/status polling and outbound tenant webhooks are live. Providers: **KitovuPay** (live in production for collection, disbursement and withdrawal), **XentriPay**, and **MTN direct** (transfer execution still partial).
 >
-> Tenant-facing docs (in `docs/`): `TENANT_APPLICATION_GUIDELINE.md`, `TENANT_DISBURSEMENT_GUIDE.md`, `TENANT_DISBURSEMENT_STATUS_GUIDE.md`, `TENANT_WALLET_FUNDING_GUIDE.md`, and the change log `TENANT_API_CHANGES_2026-12.md`.
+> Tenant-facing docs (in `docs/`): `TENANT_APPLICATION_GUIDELINE.md`, `TENANT_DISBURSEMENT_GUIDE.md`, `TENANT_DISBURSEMENT_STATUS_GUIDE.md`, `TENANT_WALLET_FUNDING_GUIDE.md`, the change log `TENANT_API_CHANGES_2026-12.md`, and the upgrade guide for balances and fees `TENANT_BACKEND_CHANGES_LEDGER_2026-12.md`.
 
 ---
 

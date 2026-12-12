@@ -1,6 +1,6 @@
 # Payment Service — Tenant API Changes, December 2026
 
-**Applies from:** 10 December 2026 · **Base URL:** `https://payments.transpip.com`
+**Applies from:** 10 December 2026 (items 10–14: 12 December 2026) · **Base URL:** `https://payments.transpip.com`
 
 This summarizes every change that affects tenant integrations. Items marked
 **Action required** can break an existing integration; review them before your next
@@ -19,7 +19,11 @@ release.
 | 7 | New job fields `sentName`, `registeredName`, `nameMatch` | No (additive) |
 | 8 | Recipient `name` optional on KitovuPay | No |
 | 9 | Clearer, faster failures for provider configuration problems | No |
-| 10 | Payout funding explained: collection and disbursement wallets, `Insufficient Funds` | Recommended review |
+| 10 | KitovuPay payouts are paid from your own balance; a short balance is refused with HTTP 400 | **Yes** |
+| 11 | 400 RWF payout fee, deducted from the recipient by default; amounts ≤ 400 rejected | **Yes** |
+| 12 | Job `amount` = what the recipient received; new `requestedAmount`, `providerFee`, `totalCharged` | **Yes**, if you reconcile on `amount` |
+| 13 | New batch statuses `AWAITING_FUNDING`, `FUNDING_FAILED`, `FUNDING_ON_HOLD` | **Yes**: stop polling on `FUNDING_FAILED` |
+| 14 | New `autoCollect` mode and commands `DSB_QUOTE_6H7J`, `LDG_BAL_1K2L`, `LDG_HIST_3M4N` | No (new features) |
 
 ---
 
@@ -171,15 +175,32 @@ do not resubmit until we confirm the fix.
 
 ---
 
-## 10. How payouts are funded
+## 10–14. Balances, payout fees and collect-then-pay (from 12 December 2026)
 
-KitovuPay payouts and withdrawals are paid from the platform's **disbursement
-wallet**. Collected money lands in a separate **collection wallet** and is moved
-across by the operator; tenants cannot trigger this or read balances. When the
-disbursement wallet is short, the payout fails with a `failReason` containing
-`Insufficient Funds` and nothing is sent. Contact operations, then resubmit the
-failed recipients with a new `idempotencyKey`. Details:
-[TENANT_WALLET_FUNDING_GUIDE.md](TENANT_WALLET_FUNDING_GUIDE.md).
+These changes affect KitovuPay payouts and withdrawals. The full list of backend
+changes, with examples and code, is in
+**[TENANT_BACKEND_CHANGES_LEDGER_2026-12.md](TENANT_BACKEND_CHANGES_LEDGER_2026-12.md)**.
+In short:
+
+- **10. Your own balance.** You have a **collection** and a **disbursement** balance
+  (`LDG_BAL_1K2L`). Payouts are paid from disbursement; a shortfall is moved
+  automatically from collection. If both are short, `DSB_INIT_3C4D` /
+  `WDR_INIT_5E6F` fail at once with HTTP 400 `Insufficient balance: …` and nothing
+  is created. Collections credit your balance net of 3%.
+- **11. Payout fee.** Each payout costs 400 RWF. By default
+  (`payoutFeeBearer: "RECIPIENT"`) the recipient receives `amount − 400`, and
+  amounts ≤ 400 are rejected. Send `"SENDER"` to pay the fee from your balance
+  instead.
+- **12. Job amounts.** `requestedAmount` is what you sent, `amount` is what the
+  recipient received, `providerFee` is the fee. Match on `requestedAmount`.
+- **13. New statuses.** `AWAITING_FUNDING` and `FUNDING_ON_HOLD` (keep polling,
+  never resubmit) and `FUNDING_FAILED` (terminal, nothing was paid).
+- **14. New features.** `autoCollect: true` with a `fundingPhone` collects the
+  total plus 3% from a payer, then pays every recipient automatically.
+  `DSB_QUOTE_6H7J` previews fees and amounts; `LDG_HIST_3M4N` lists balance
+  movements.
+
+How the money flows: [TENANT_WALLET_FUNDING_GUIDE.md](TENANT_WALLET_FUNDING_GUIDE.md).
 
 ---
 
@@ -194,8 +215,14 @@ failed recipients with a new `idempotencyKey`. Details:
 - [ ] Optionally call `WLT_VERIFY_3K4M` before payouts and collections.
 - [ ] Optionally use `sentName` / `registeredName` / `nameMatch` in your UI and reconciliation.
 - [ ] Alert on `Insufficient Funds` payout failures and tell operations before large payout runs.
+- [ ] Handle HTTP 400 `Insufficient balance:` at request time; never retry it automatically.
+- [ ] Show recipients `amount − 400` (or the quote's `receives`), or send `payoutFeeBearer: "SENDER"`.
+- [ ] Block recipient amounts ≤ 400 when the recipient pays the fee.
+- [ ] Match jobs on `requestedAmount`; treat `amount` as "recipient received".
+- [ ] Treat `FUNDING_FAILED` as terminal; never resubmit `AWAITING_FUNDING` / `FUNDING_ON_HOLD`.
 
 **Updated guides:**
+[Backend changes for balances & fees](TENANT_BACKEND_CHANGES_LEDGER_2026-12.md) ·
 [Disbursement & withdrawal](TENANT_DISBURSEMENT_GUIDE.md) ·
 [Payout status](TENANT_DISBURSEMENT_STATUS_GUIDE.md) ·
 [Wallet funding](TENANT_WALLET_FUNDING_GUIDE.md) ·

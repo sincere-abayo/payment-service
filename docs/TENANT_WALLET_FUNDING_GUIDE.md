@@ -4,6 +4,9 @@
 
 This guide covers payouts and withdrawals routed to KitovuPay (`provider: "kitovupay"`). It explains where the money comes from, the fees, and how to make one call that collects from a payer and then pays several people.
 
+> **Upgrading an existing integration?** Start with
+> [TENANT_BACKEND_CHANGES_LEDGER_2026-12.md](TENANT_BACKEND_CHANGES_LEDGER_2026-12.md).
+>
 > Related: [Disbursement & withdrawal guide](TENANT_DISBURSEMENT_GUIDE.md) ·
 > [Payout status guide](TENANT_DISBURSEMENT_STATUS_GUIDE.md) ·
 > [Application guideline](TENANT_APPLICATION_GUIDELINE.md)
@@ -144,7 +147,7 @@ Show these figures to your user before they confirm.
 
 | Command | Body | Returns |
 |---|---|---|
-| `LDG_BAL_1K2L` | `{ "apiKey" }` | `{ collection, disbursement, total }` in RWF |
+| `LDG_BAL_1K2L` | `{ "apiKey" }` | `{ currency: "RWF", collection, disbursement, total }` |
 | `LDG_HIST_3M4N` | `{ "apiKey", "wallet"?: "COLLECTION"\|"DISBURSEMENT", "limit"?: 1-200, "before"?: ISO date }` | `{ entries: [...] }`, newest first |
 
 Entry reasons:
@@ -171,7 +174,10 @@ The response includes `providerFee`, `totalChargedToTenant` and `amountToRecipie
 ## 8. Backend checklist
 
 - [ ] Read `requestedAmount`, `providerFee` and `amount` (= what the recipient received) on each job, from `DSB_STATUS_4E5F` or the webhook.
-- [ ] Handle the new batch statuses `AWAITING_FUNDING`, `FUNDING_FAILED` and `FUNDING_ON_HOLD`.
+- [ ] Match jobs to your records on `requestedAmount` (the amount you sent), not `amount`.
+- [ ] Handle the new batch statuses `AWAITING_FUNDING`, `FUNDING_FAILED` and `FUNDING_ON_HOLD`; `FUNDING_FAILED` is terminal.
+- [ ] With `payoutFeeBearer: "RECIPIENT"`, block recipient amounts of 400 RWF or less.
+- [ ] Treat HTTP 409 `…unknown outcome…` as "contact operations", not as retryable.
 - [ ] Treat HTTP 400 `Insufficient balance` as "top up first", not as a retryable error.
 - [ ] On `FUNDING_FAILED`, ask the payer to try again with a **new** `idempotencyKey`.
 - [ ] Never resubmit a batch that is `AWAITING_FUNDING`, `PROCESSING` or `FUNDING_ON_HOLD`.

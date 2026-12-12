@@ -407,5 +407,9 @@ Private project - All rights reserved
 For issues and questions, refer to:
 
 - `PAYMENT_SERVICE_DOCS.md` - Detailed API documentation
-- `TENANT_APPLICATION_GUIDELINE.md` - Tenant integration guide
-- `TENANT_DISBURSEMENT_GUIDE.md` - Xentry disbursement integration guide for tenant backends
+- `docs/TENANT_APPLICATION_GUIDELINE.md` - Tenant integration guide
+- `docs/TENANT_DISBURSEMENT_GUIDE.md` - Disbursement, withdrawal and wallet verification guide for tenant backends
+- `docs/TENANT_DISBURSEMENT_STATUS_GUIDE.md` - Payout status and failure handling
+- `docs/TENANT_WALLET_FUNDING_GUIDE.md` - Tenant balances, payout/collection fees and autoCollect
+- `docs/TENANT_API_CHANGES_2026-12.md` - December 2026 tenant API change log
+- `docs/TENANT_BACKEND_CHANGES_LEDGER_2026-12.md` - Backend changes tenants must make for balances and fees

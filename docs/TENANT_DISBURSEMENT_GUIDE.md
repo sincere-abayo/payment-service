@@ -6,7 +6,8 @@ completion.
 
 > What changed recently? See [TENANT_API_CHANGES_2026-12.md](TENANT_API_CHANGES_2026-12.md).
 > Status handling in depth: [TENANT_DISBURSEMENT_STATUS_GUIDE.md](TENANT_DISBURSEMENT_STATUS_GUIDE.md).
-> Where payout money comes from: [TENANT_WALLET_FUNDING_GUIDE.md](TENANT_WALLET_FUNDING_GUIDE.md).
+> Where payout money comes from, fees, `autoCollect`: [TENANT_WALLET_FUNDING_GUIDE.md](TENANT_WALLET_FUNDING_GUIDE.md).
+> Upgrading for balances and fees (12 Dec 2026): [TENANT_BACKEND_CHANGES_LEDGER_2026-12.md](TENANT_BACKEND_CHANGES_LEDGER_2026-12.md).
 
 ---
 
@@ -27,9 +28,11 @@ Your backend ──POST / (x-command)──▶ Payment Service ──▶ Provide
 - Every payout is a **recipient** funded from the provider's merchant wallet. There
   is no sender phone and no separate charge/fee job: to pay a fee to someone, add
   them as another recipient.
-- With KitovuPay, payouts come from the platform's **disbursement wallet**, which the
-  operator tops up from collected funds. If it is short, payouts fail with
-  `Insufficient Funds` — see the
+- With KitovuPay, payouts are paid from **your disbursement balance**. A shortfall is
+  moved automatically from your collection balance; if both are short the request
+  is refused with HTTP 400 `Insufficient balance: …`. Alternatively, `autoCollect`
+  collects the money from a payer's phone first. Each payout costs **400 RWF**,
+  deducted from the recipient by default. See the
   [wallet funding guide](TENANT_WALLET_FUNDING_GUIDE.md).
 - The provider (`kitovupay` or `xentry`) is chosen by the operator's routing
   configuration and pinned to the batch when it is created; it is returned as
@@ -128,13 +131,18 @@ payouts.
 | `userPseudoId` | string | ✅ | Your reference for the end user/order |
 | `totalAmount` | int | ✅ | Positive integer; must equal the sum of recipient amounts |
 | `recipients` | array | ✅ | Non-empty, see below |
+| `payoutFeeBearer` | string | ⬜ | KitovuPay only. `"RECIPIENT"` (default): recipient receives `amount − 400`. `"SENDER"`: recipient receives `amount`, your balance pays `amount + 400`. `"PLATFORM"`: only when agreed with operations |
+| `autoCollect` | boolean | ⬜ | KitovuPay only. `true`: collect the total from `fundingPhone` first, then pay. Default `false` (pay from your balance) |
+| `fundingPhone` | string | with `autoCollect` | MTN/Airtel Rwanda number of the payer |
+| `fundingName` | string | ⬜ | Payer name, up to 120 characters |
+| `collectionFeeBearer` | string | ⬜ | With `autoCollect`. `"PAYER"` (default): payer pays total + 3%. `"PLATFORM"`: only when agreed with operations |
 
 **Each recipient**
 
 | Field | Type | Required | Rules |
 |---|---|---|---|
 | `phone` | string | ✅ | `07…`, `2507…` or `+2507…`; normalized to local `07…` |
-| `amount` | int | ✅ | Positive integer (RWF) |
+| `amount` | int | ✅ | Positive integer (RWF). On KitovuPay with `payoutFeeBearer: "RECIPIENT"`, must be more than 400 |
 | `name` | string | KitovuPay ⬜ / XentriPay ✅ | Recipient's registered wallet name — see §7 |
 | `telecomProviderId` | string | ⬜ | `"63510"` MTN / `"63514"` Airtel; derived from the prefix when omitted |
 
@@ -154,15 +162,16 @@ curl -X POST https://payments.transpip.com/ \
     "apiKey": "<TENANT_KEY>",
     "idempotencyKey": "payout_order_8812_1",
     "userPseudoId": "user_abc123",
-    "totalAmount": 1000,
+    "totalAmount": 2000,
+    "payoutFeeBearer": "RECIPIENT",
     "recipients": [
-      { "phone": "0781111111", "amount": 500, "name": "Alice Uwase" },
-      { "phone": "0731234567", "amount": 500, "name": "Jean Uwimana" }
+      { "phone": "0781111111", "amount": 1000, "name": "Alice Uwase" },
+      { "phone": "0731234567", "amount": 1000, "name": "Jean Uwimana" }
     ]
   }'
 ```
 
-**Response `data`**
+**Response `data`** (KitovuPay, paid from your balance)
 
 ```json
 {
@@ -170,9 +179,32 @@ curl -X POST https://payments.transpip.com/ \
   "status": "PROCESSING",
   "provider": "kitovupay",
   "jobCount": 2,
-  "message": "Batch accepted. 2 payouts queued."
+  "autoCollect": false,
+  "payoutFeeBearer": "RECIPIENT",
+  "payoutFeePerRecipient": 400,
+  "totalAmount": 2000,
+  "totalPayoutFees": 800,
+  "recipientsReceive": 1200,
+  "tenantDisbursementDebit": 2000,
+  "platformPaysPayoutFees": 0,
+  "recipients": [
+    { "phone": "0781111111", "requestedAmount": 1000, "payoutFee": 400, "receives": 600 },
+    { "phone": "0731234567", "requestedAmount": 1000, "payoutFee": 400, "receives": 600 }
+  ],
+  "balances": { "currency": "RWF", "collection": 3000, "disbursement": 0, "total": 3000 },
+  "message": "Batch accepted. 2 payouts queued, 2000 RWF held from your disbursement balance."
 }
 ```
+
+With `autoCollect: true` the batch starts as `AWAITING_FUNDING`, the response adds
+`fundingCollectionId` and `funding: { payerPays, collectionFee, … }`, and the payouts
+start once the payer approves. See the
+[wallet funding guide](TENANT_WALLET_FUNDING_GUIDE.md), §4. XentriPay batches return
+only `batchId`, `status`, `provider`, `jobCount` and `message`.
+
+**Preview first.** `DSB_QUOTE_6H7J` takes the same body (without `idempotencyKey` and
+`userPseudoId`), creates nothing, and returns the same breakdown plus your balances
+or the payer's amount. Show it to your user before they confirm.
 
 `jobCount` is the number of recipients. Sending the same `idempotencyKey` again
 returns the original batch (`"message": "Idempotent replay: returning existing batch …"`)
@@ -195,6 +227,10 @@ A single payout to one wallet (cash-out).
 | `amount` | int | ✅ | Positive integer, up to the deployment maximum (default 10,000,000 RWF) |
 | `name` | string | KitovuPay ⬜ / XentriPay ✅ | Registered wallet name, up to 120 characters — see §7 |
 | `telecomProviderId` | string | ⬜ | `"63510"` / `"63514"`; derived from the prefix when omitted |
+| `payoutFeeBearer` | string | ⬜ | KitovuPay only; same values as for disbursements. Default `"RECIPIENT"` |
+
+On KitovuPay a withdrawal is paid from your balance like a disbursement (automatic
+shortfall move, HTTP 400 `Insufficient balance: …` when both balances are short).
 
 ```bash
 curl -X POST https://payments.transpip.com/ \
@@ -224,12 +260,16 @@ curl -X POST https://payments.transpip.com/ \
   "recipientName": "Alice Uwase",
   "telecomProviderId": "63510",
   "requestedAmount": 5000,
-  "providerFee": 0,
+  "payoutFeeBearer": "RECIPIENT",
+  "providerFee": 400,
   "totalChargedToTenant": 5000,
-  "amountToRecipient": 5000,
+  "amountToRecipient": 4600,
+  "balances": { "currency": "RWF", "collection": 0, "disbursement": 12000, "total": 12000 },
   "message": "Withdrawal accepted and queued for processing."
 }
 ```
+
+Here `amount` is the amount you requested; the recipient gets `amountToRecipient`.
 
 Track it with `WDR_STATUS_7G8H` using the **`batchId`** (not the `jobId`). Re-sending
 the same `idempotencyKey` with the same details returns the original withdrawal;
@@ -253,15 +293,19 @@ with different details it fails with HTTP 409
   "status": "PARTIALLY_FAILED",
   "provider": "kitovupay",
   "isWithdraw": false,
-  "totalAmount": 200,
-  "providerFee": 0,
-  "totalChargedToTenant": 200,
+  "totalAmount": 2000,
+  "providerFee": 800,
+  "totalChargedToTenant": 2000,
+  "payoutFeeBearer": "RECIPIENT",
   "userPseudoId": "user_abc123",
   "jobs": [
     {
       "jobId": "20120961-8656-4015-bb08-01452bb76e89",
       "phone": "0781111111",
-      "amount": 100,
+      "requestedAmount": 1000,
+      "amount": 600,
+      "providerFee": 400,
+      "totalCharged": 1000,
       "type": "PAYOUT",
       "status": "SUCCESS",
       "mtnRef": "2335107",
@@ -276,7 +320,10 @@ with different details it fails with HTTP 409
     {
       "jobId": "b1a2f403-04a0-4187-8e41-5069ca168861",
       "phone": "0791111111",
-      "amount": 100,
+      "requestedAmount": 1000,
+      "amount": 600,
+      "providerFee": 400,
+      "totalCharged": 1000,
       "type": "PAYOUT",
       "status": "FAILED",
       "mtnRef": null,
@@ -294,10 +341,21 @@ with different details it fails with HTTP 409
 }
 ```
 
+The failed job's 1 000 RWF was returned to your disbursement balance. `autoCollect`
+batches also include `"autoCollect": true` and
+`funding: { collectionId, phone, status, payerPays, collectionFee, collectionFeeBearer, failReason }`.
+
+**Batch fields added for KitovuPay:** `providerFee` (sum of payout fees),
+`totalChargedToTenant` (what the batch cost your balance), `payoutFeeBearer`.
+
 **Job fields**
 
 | Field | Meaning |
 |---|---|
+| `requestedAmount` | The amount you sent for this recipient. Match your records on this |
+| `amount` | What was sent to the recipient (`requestedAmount − 400` with `RECIPIENT`) |
+| `providerFee` | Payout fee for this job (`0` on XentriPay and older batches) |
+| `totalCharged` | What this job cost your balance |
 | `type` | `PAYOUT` (batches created before December 2026 may also show a `CHARGE` job) |
 | `status` | `QUEUED`, `PROCESSING`, `SUCCESS` or `FAILED` |
 | `mtnRef` | Provider reference (historical name). KitovuPay: its transaction ID when returned, otherwise the service's 7-digit KitovuPay reference. XentriPay: its ref id |
@@ -317,7 +375,13 @@ your batches newest first with `batchId`, `status`, `provider`, `totalAmount`,
 ```
 Job:    QUEUED ──▶ PROCESSING ──▶ SUCCESS | FAILED            (terminal)
 Batch:  PROCESSING ──▶ COMPLETED (all SUCCESS) | PARTIALLY_FAILED (≥ 1 FAILED)
+autoCollect batch:
+        AWAITING_FUNDING ──▶ PROCESSING ──▶ COMPLETED | PARTIALLY_FAILED
+                         └─▶ FUNDING_FAILED   (payer did not pay; all jobs FAILED, nothing sent)
+                         └─▶ FUNDING_ON_HOLD ──▶ PROCESSING | FUNDING_FAILED   (operations check)
 ```
+
+Terminal batch statuses: `COMPLETED`, `PARTIALLY_FAILED`, `FUNDING_FAILED`.
 
 Only `SUCCESS` means paid. Never treat `PROCESSING` or a provider reference as payment.
 
@@ -376,8 +440,12 @@ terminal. Disbursements send `batch.completed`; withdrawals send `withdrawal.com
   "userPseudoId": "user_abc123",
   "isWithdraw": false,
   "status": "PARTIALLY_FAILED",
-  "totalAmount": 200,
-  "jobs": [ { "jobId": "…", "phone": "0781111111", "amount": 100, "type": "PAYOUT",
+  "totalAmount": 2000,
+  "providerFee": 800,
+  "totalChargedToTenant": 2000,
+  "payoutFeeBearer": "RECIPIENT",
+  "jobs": [ { "jobId": "…", "phone": "0781111111", "requestedAmount": 1000, "amount": 600,
+              "providerFee": 400, "type": "PAYOUT",
               "status": "SUCCESS", "mtnRef": "2335107", "recipientName": "Alice Uwase",
               "validatedRecipientName": "Alice Marie UWASE", "sentName": "Alice Uwase",
               "registeredName": "Alice Marie UWASE", "nameMatch": true,
@@ -386,6 +454,10 @@ terminal. Disbursements send `batch.completed`; withdrawals send `withdrawal.com
 }
 ```
 
+- `status` can also be `FUNDING_FAILED` for an `autoCollect` batch whose payer did
+  not pay. `autoCollect` batches add `autoCollect`, `fundingCollectionId`,
+  `fundingAmount`, `fundingFee` and `collectionFeeBearer`. No separate
+  `collection.completed` webhook is sent for the funding payment.
 - The webhook is **not signed**. Respond `2xx` quickly and confirm with the status
   command before changing financial records.
 - Delivery is retried up to 5 times with exponential backoff from 30 s, then
@@ -409,6 +481,13 @@ terminal. Disbursements send `batch.completed`; withdrawals send `withdrawal.com
 | `name is required for Xentry withdrawals and must match the recipient's registered wallet account name` |
 | `phone must be a supported Rwandan mobile-money number` (withdrawal) |
 | `amount exceeds the maximum withdrawal of … RWF` |
+| `Insufficient balance: this payout needs … RWF; you have … RWF in disbursement and … RWF in collection. …` (KitovuPay; nothing created, do not auto-retry) |
+| `recipients[0].amount must be more than the 400 RWF payout fee, which is deducted from it (payoutFeeBearer RECIPIENT)` |
+| `payoutFeeBearer must be RECIPIENT, SENDER or PLATFORM` / `collectionFeeBearer must be PAYER or PLATFORM` |
+| `payoutFeeBearer PLATFORM is not available right now: …` / `collectionFeeBearer PLATFORM is not available right now: …` |
+| `autoCollect must be true or false` / `fundingPhone is required` / `fundingPhone must be a Rwandan MTN or Airtel mobile-money number` |
+| `autoCollect is only available when disbursements are routed to KitovuPay` |
+| `Could not move … RWF from collection to disbursement: …` (retry later with the same `idempotencyKey`) |
 
 **Auth / access**
 
@@ -419,6 +498,7 @@ terminal. Disbursements send `batch.completed`; withdrawals send `withdrawal.com
 | 403 | `Tenant account is not active` |
 | 404 | `Batch not found` / `Withdrawal not found` |
 | 409 | `idempotencyKey is already bound to different withdrawal details` |
+| 409 | `Moving … RWF from collection to disbursement has an unknown outcome; …` (contact operations, do not retry) |
 
 **Per-job failures** appear in `failReason`, not as HTTP errors. Examples:
 
@@ -426,7 +506,8 @@ terminal. Disbursements send `batch.completed`; withdrawals send `withdrawal.com
 Recipient name mismatch: "…" does not match the wallet's registered holder "…". Payout not sent; …
 KitovuPay: <provider reason>
 KitovuPay disbursement rejected: <provider message>
-KitovuPay disbursement rejected: KitovuPay HTTP 400: Insufficient Funds …   ← wallet needs a top-up
+KitovuPay disbursement rejected: KitovuPay HTTP 400: Insufficient Funds …   ← provider wallet short; contact operations
+Funding collection failed or was not approved by the payer   ← autoCollect batch, FUNDING_FAILED
 KitovuPay returned a non-JSON response (HTTP 403, …). Check the KitovuPay baseUrl …   ← operations issue
 XentriPay: payout rejected (Correct Registered name is : …)
 XentriPay: payout failed (Insufficient wallet balance.)
@@ -446,13 +527,17 @@ operations rather than retrying automatically.
 2. **Verify, then pay.** Call `WLT_VERIFY_3K4M` and show the holder name to your user
    before they confirm; send the confirmed name as `name`.
 3. **Poll with backoff.** Every 5–10 s for the first minute, then 30–60 s while
-   `PROCESSING`; stop at `COMPLETED` / `PARTIALLY_FAILED`.
+   `PROCESSING`, `AWAITING_FUNDING` or `FUNDING_ON_HOLD`; stop at `COMPLETED`,
+   `PARTIALLY_FAILED` or `FUNDING_FAILED`.
 4. **Partial failure.** Keep successful jobs; re-submit only `FAILED` recipients, after
    fixing the cause, in a new batch with a new `idempotencyKey`.
 5. **Never retry a `QUEUED` or `PROCESSING` job** — it may still complete.
 6. **Compare `provider` case-insensitively** and store `batchId`, `jobId`, `status`,
    `mtnRef` and `failReason` for reconciliation.
-7. **Reconcile daily** with `TNT_LSTBTCH_1A1B`.
+7. **Reconcile daily** with `TNT_LSTBTCH_1A1B`, match jobs on `requestedAmount`, and
+   check your balances with `LDG_BAL_1K2L` / `LDG_HIST_3M4N`.
+8. **Show fees before confirming.** Call `DSB_QUOTE_6H7J` and show each recipient's
+   `receives` (and the payer's `payerPays` with `autoCollect`).
 
 ```js
 async function call(command, body) {
@@ -471,7 +556,7 @@ async function waitForBatch(batchId, { timeoutMs = 24 * 3600_000 } = {}) {
   let delay = 5_000;
   while (Date.now() < deadline) {
     const batch = await call('DSB_STATUS_4E5F', { batchId });
-    if (batch.status === 'COMPLETED' || batch.status === 'PARTIALLY_FAILED') return batch;
+    if (['COMPLETED', 'PARTIALLY_FAILED', 'FUNDING_FAILED'].includes(batch.status)) return batch;
     await new Promise((r) => setTimeout(r, delay));
     delay = Math.min(delay * 1.5, 60_000);
   }
@@ -486,10 +571,13 @@ async function waitForBatch(batchId, { timeoutMs = 24 * 3600_000 } = {}) {
 | Command | Purpose |
 |---|---|
 | `WLT_VERIFY_3K4M` | Look up a wallet's registered holder name |
-| `DSB_INIT_3C4D` | Create a payout batch (one payout per recipient) |
+| `DSB_QUOTE_6H7J` | Preview fees, amounts received and balances; creates nothing |
+| `DSB_INIT_3C4D` | Create a payout batch (one payout per recipient), optionally `autoCollect` |
 | `DSB_STATUS_4E5F` | Batch status with per-job detail |
 | `WDR_INIT_5E6F` | Create a single withdrawal payout |
 | `WDR_STATUS_7G8H` | Withdrawal status (by `batchId`) |
 | `TNT_BTCHSTS_2C2D` | Batch status (shorter summary, same jobs) |
 | `TNT_LSTBTCH_1A1B` | List your batches |
+| `LDG_BAL_1K2L` | Your collection and disbursement balances |
+| `LDG_HIST_3M4N` | Your balance movements, newest first |
 | `COL_INIT_8A9B` / `COL_STATUS_9C0D` | Collections — see the collection guide |
